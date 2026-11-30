@@ -208,6 +208,14 @@ restore, Postgres, and the Pi (disk, temperature, memory). Every rule has unit t
 they should page for, the blip they shouldn't, when they clear. Alertmanager sends what
 fires to ntfy on my phone.
 
+## Performance
+
+[`loadtest/`](loadtest) is a k6 test of the page views the web UI makes, run against
+production through the tailnet (`make loadtest PROFILE=smoke|baseline|stress`). Its
+fixtures go under one test company that's deleted afterwards. At a steady 5 page views a
+second on the Pi, reads take 1–5 ms at p95 and every write about 15 ms, most likely
+the commit to the USB hard disk. Results and what they show: [docs/perf.md](docs/perf.md).
+
 ## Development
 
 Requires Go 1.27+, Docker, [golangci-lint](https://golangci-lint.run/) v2, and Node 22.12+

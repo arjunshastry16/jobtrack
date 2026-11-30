@@ -77,6 +77,10 @@ test-deploy: ## Test deploy/deploy.sh (deploy, rollback, skip, lock) on a throwa
 test-backup: ## Test deploy/backup.sh and restore-test.sh (rotation, restores, failures) against a throwaway database
 	scripts/test-backup.sh
 
+.PHONY: loadtest
+loadtest: ## Load-test a running jobtrack with k6: make loadtest PROFILE=smoke|baseline|stress BASE_URL=https://<pi>:9443 (docs/perf.md)
+	loadtest/run.sh $(PROFILE) $(BASE_URL)
+
 .PHONY: test
 test: ## Run all tests (with the race detector where supported)
 	go test $(RACE_FLAG) -count=1 ./...
@@ -91,9 +95,9 @@ ACTIONLINT_IMAGE := rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47e
 SHELLCHECK_IMAGE := koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
 
 .PHONY: lint-ops
-lint-ops: ## Lint GitHub workflows, shell scripts, the production compose files, Prometheus's and Alertmanager's configs, and test the alert rules (dashboards: make test)
+lint-ops: ## Lint GitHub workflows, shell scripts, the production compose files, Prometheus's and Alertmanager's configs and the load test, and test the alert rules (dashboards: make test)
 	docker run --rm --volume "$(CURDIR):/repo:ro" --workdir /repo $(ACTIONLINT_IMAGE) -no-color
-	docker run --rm --volume "$(CURDIR):/repo:ro" --workdir /repo $(SHELLCHECK_IMAGE) scripts/*.sh deploy/*.sh deploy/observability/*.sh
+	docker run --rm --volume "$(CURDIR):/repo:ro" --workdir /repo $(SHELLCHECK_IMAGE) scripts/*.sh deploy/*.sh deploy/observability/*.sh loadtest/*.sh
 	JOBTRACK_IMAGE=check JOBTRACK_DB_PASSWORD=check JOBTRACK_ALLOWED_LOGINS=check@example \
 		docker compose --file deploy/compose.yml --env-file /dev/null config --quiet
 	JOBTRACK_MONITOR_DB_PASSWORD=check GRAFANA_ADMIN_LOGIN=check@example GRAFANA_ADMIN_PASSWORD=check \
@@ -106,11 +110,16 @@ lint-ops: ## Lint GitHub workflows, shell scripts, the production compose files,
 		$(PROMETHEUS_IMAGE) test rules jobtrack.test.yml host.test.yml
 	docker run --rm --volume "$(CURDIR)/deploy/observability:/cfg:ro" --entrypoint amtool $(ALERTMANAGER_IMAGE) \
 		check-config /cfg/alertmanager.yml
+	@# The load test parses and sets up every profile (it isn't run: that needs a target).
+	for p in smoke baseline stress; do \
+		docker run --rm --volume "$(CURDIR)/loadtest:/scripts:ro" $(K6_IMAGE) inspect --env PROFILE=$$p /scripts/jobtrack.js >/dev/null || exit 1; \
+	done
 
 # promtool and amtool come from the images the stack runs, so the checks and production
 # never disagree.
 PROMETHEUS_IMAGE := $(shell sed -n 's/^ *image: \(prom\/prometheus:.*\)$$/\1/p' deploy/observability/compose.yml)
 ALERTMANAGER_IMAGE := $(shell sed -n 's/^ *image: \(prom\/alertmanager:.*\)$$/\1/p' deploy/observability/compose.yml)
+K6_IMAGE := $(shell sed -n 's/^k6_image=//p' loadtest/run.sh)
 
 .PHONY: fmt
 fmt: ## Format code (gofmt + goimports via golangci-lint)

@@ -25,3 +25,6 @@ web/node_modules/
 /.data/
 # Written by deploy/observability/setup.sh on the Pi; never committed.
 deploy/observability/secrets/
+
+# k6 results (loadtest/run.sh)
+/loadtest/results/
