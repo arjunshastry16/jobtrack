@@ -32,7 +32,7 @@ Everything lives in `~/stacks/jobtrack`:
 
 | File | What it is |
 |---|---|
-| `compose.yml`, `deploy.sh`, `heartbeat.sh` | Copies of the repo's [`deploy/`](../deploy) files. Re-copy them when they change. |
+| `compose.yml`, `deploy.sh`, `heartbeat.sh`, `backup.sh` | Copies of the repo's [`deploy/`](../deploy) files. Re-copy them when they change. |
 | `.env` (mode 600) | Image digest, database password, allowed logins, ntfy and Kuma URLs. Never committed. |
 | `deploys.log` | One line per deploy or rollback. |
 | `.deploy-failed` | The digest of the last build that failed its gate. It isn't retried until `:main` moves or you pass `--force`. |
@@ -48,20 +48,21 @@ The user crontab runs:
 ```
 */2 * * * * /home/admin/stacks/jobtrack/deploy.sh 2>&1 | logger -t jobtrack-deploy
 * * * * *   /home/admin/stacks/jobtrack/heartbeat.sh 2>&1 | logger -t jobtrack-heartbeat
+30 3 * * *  /home/admin/stacks/jobtrack/backup.sh 2>&1 | logger -t jobtrack-backup
 ```
 
 ## Watching it
 
-- **ntfy** (phone): every deploy, every rollback (high priority) and a failed rollback
-  (urgent).
+- **ntfy** (phone): every deploy, every rollback (high priority), a failed rollback
+  (urgent) and a failed backup (high priority).
 - **Uptime Kuma** (`:8443`): the *jobtrack* push monitor. `heartbeat.sh` checks `/readyz`
   from the host every minute and pushes up or down. If pushes stop, Kuma alerts anyway.
   Kuma can't poll jobtrack itself: see the comment at the top of
   [`heartbeat.sh`](../deploy/heartbeat.sh).
 - **Homepage** (`:10000`): a jobtrack tile that links to the app.
 - **Grafana** (`:7443`): dashboards for the app, the Pi and Postgres.
-- **Alerts** (ntfy): SLO burn rates, the api or database down, dead jobs, a full disk, a
-  hot Pi. What each means and what to do: [SLOs.md](SLOs.md).
+- **Alerts** (ntfy): SLO burn rates, the api or database down, dead jobs, backups that
+  stopped, a full disk, a hot Pi. What each means and what to do: [SLOs.md](SLOs.md).
 
 ## Metrics and Grafana
 
@@ -162,6 +163,51 @@ The next push to main moves `:main` and deploys as normal.
 Pause deploys (say, while debugging on the Pi): comment out the `deploy.sh` line with
 `crontab -e`. Put it back when done.
 
+## Backups
+
+`backup.sh` runs at 03:30 every night. It dumps the database with `pg_dump
+--format=custom` (run inside the db container, so it always matches the server),
+checks that `pg_restore` can read all of it and that jobtrack's tables are in it, and saves it on the USB HDD:
+
+```
+/mnt/cnimbus/jobtrack/backups/      (mode 700: the dumps hold all of jobtrack's data)
+  daily/jobtrack-<date>.dump        the 7 newest nights
+  weekly/jobtrack-<date>.dump       the 4 newest weeks (hard links: no extra space
+                                    while a week's dump is still a daily one too)
+/mnt/cnimbus/jobtrack/textfile/jobtrack_backup.prom   metrics for node_exporter
+```
+
+Old dumps are deleted only after a new one has been checked. A failed run notifies ntfy
+straight away. The metrics catch what the script can't report itself, such as cron not
+running it: `BackupTooOld` fires when the last good backup is over 26 hours old, and
+`BackupMissing` when there are no backup metrics at all ([SLOs.md](SLOs.md#backuptooold-backupmissing)).
+
+```bash
+~/stacks/jobtrack/backup.sh                       # a backup now (replaces today's)
+ls -l /mnt/cnimbus/jobtrack/backups/*/            # what's kept
+journalctl -t jobtrack-backup --since yesterday   # what the last runs said
+```
+
+The backups sit on the same disk as the database, so they cover a bad migration, a
+mistaken delete or a corrupt database, but not losing the USB HDD itself. Copying them
+off the Pi is the next thing to add.
+
+**Restoring.** Over the live database (stop the api so nothing writes during the
+restore, and pause deploys with `crontab -e` so cron doesn't start it again):
+
+```bash
+cd ~/stacks/jobtrack
+docker compose stop api
+docker compose exec -T db pg_restore --username=jobtrack --dbname=jobtrack \
+    --clean --if-exists --single-transaction --exit-on-error \
+    < /mnt/cnimbus/jobtrack/backups/daily/jobtrack-<date>.dump
+docker compose up -d --wait
+```
+
+`--single-transaction` makes it all or nothing: if anything fails, the database is left
+as it was. The monitoring login (`jobtrack_monitor`) isn't in the dump, since it's a
+server-wide role, and is unaffected. `make test-backup` runs this same command.
+
 ## Migrations and rollback
 
 A rollback swaps the image, not the database: migrations that already ran stay. So every
@@ -178,6 +224,11 @@ migration has to work with the previous release too (expand, then contract):
 (project `jobtrack-deploytest`, port 8092) and a local registry, next to production
 without touching it. It covers a deploy, a no-op, two kinds of rollback, the failed-build
 skip, `--force`, the lock, a revert, and the Kuma heartbeat.
+
+`make test-backup` runs `backup.sh` against a throwaway database (project
+`jobtrack-backuptest`) on 40 pretend nights in a row and checks what's kept, that a
+backup restores over a changed database, and that a failure (database down, wrong
+database, a second run at once) keeps the older backups and notifies. CI runs it too.
 
 ## Bad-build drill (2026-11-18)
 

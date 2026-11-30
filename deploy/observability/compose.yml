@@ -83,6 +83,8 @@ services:
       - --no-collector.sockstat
       - --no-collector.conntrack
       - --no-collector.arp
+      # deploy/backup.sh leaves its metrics here (through the read-only / mount below).
+      - --collector.textfile.directory=/rootfs${OBSERVABILITY_DATA_DIR:-/mnt/cnimbus/jobtrack}/textfile
     volumes:
       - type: bind
         source: /proc

@@ -73,6 +73,10 @@ image: ## Build the container image jobtrack:local for this machine's platform
 test-deploy: ## Test deploy/deploy.sh (deploy, rollback, skip, lock) on a throwaway stack and registry
 	scripts/test-deploy.sh
 
+.PHONY: test-backup
+test-backup: ## Test deploy/backup.sh (rotation, restore, failures) against a throwaway database
+	scripts/test-backup.sh
+
 .PHONY: test
 test: ## Run all tests (with the race detector where supported)
 	go test $(RACE_FLAG) -count=1 ./...

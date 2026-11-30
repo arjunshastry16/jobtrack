@@ -136,6 +136,19 @@ docker compose exec db psql -U jobtrack -d jobtrack -c \
 docker compose exec db psql -U jobtrack -d jobtrack -c "DELETE FROM jobs WHERE id = <id>"
 ```
 
+### BackupTooOld, BackupMissing
+
+The nightly backup stopped. `BackupTooOld`: the last good one is over 26 hours old (the
+backup runs at 03:30). `BackupMissing`: Prometheus has no backup metrics at all, so the
+HDD isn't mounted or `backup.sh` has never succeeded. A failed run also sent its own
+ntfy message, saying which step failed.
+
+1. `journalctl -t jobtrack-backup --since "2 days ago"`: did it run, and what failed?
+2. `crontab -l | grep backup`: is it still scheduled?
+3. `ls -l /mnt/cnimbus/jobtrack/backups/daily/`: is the HDD there (`DiskAlmostFull`)?
+4. Run `~/stacks/jobtrack/backup.sh` by hand once fixed; the alert clears at the next
+   scrape. More in [deploy.md](deploy.md#backups).
+
 ### PostgresDown
 
 postgres_exporter can't query the database. `docker compose ps db` and

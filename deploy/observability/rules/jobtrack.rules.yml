@@ -126,3 +126,25 @@ groups:
         annotations:
           summary: '{{ $value }} {{ $labels.kind }} job(s) failed every attempt'
           description: Jobs were given up on after their last retry. See docs/SLOs.md.
+
+  # deploy/backup.sh writes these through node_exporter's textfile collector after each
+  # good backup; it runs nightly at 03:30.
+  - name: jobtrack-backups
+    rules:
+      - alert: BackupTooOld
+        expr: time() - max(jobtrack_backup_last_success_timestamp_seconds) > 26 * 3600
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: jobtrack's last good backup is {{ $value | humanizeDuration }} old
+          description: The nightly backup failed or didn't run. See docs/SLOs.md.
+
+      # No backup metrics at all, while node_exporter itself is up (TargetDown covers that):
+      # the HDD isn't mounted, or backup.sh has never succeeded.
+      - alert: BackupMissing
+        expr: absent(jobtrack_backup_last_success_timestamp_seconds) and on() up{job="node"} == 1
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: Prometheus has no record of any jobtrack backup
+          description: node_exporter serves no backup metrics from the HDD. See docs/SLOs.md.

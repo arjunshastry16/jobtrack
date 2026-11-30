@@ -33,7 +33,7 @@ jobs:
   ops-lint:
     name: Workflows and scripts
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,6 +42,9 @@ jobs:
       # from the same pinned images as `make lint-ops`.
       - name: Lint
         run: make lint-ops
+      # backup.sh against a throwaway Postgres: rotation, a restore, the failure cases.
+      - name: Test backup.sh
+        run: make test-backup
 
   generated:
     name: Generated code up to date
