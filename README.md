@@ -212,9 +212,12 @@ fires to ntfy on my phone.
 
 [`loadtest/`](loadtest) is a k6 test of the page views the web UI makes, run against
 production through the tailnet (`make loadtest PROFILE=smoke|baseline|stress`). Its
-fixtures go under one test company that's deleted afterwards. At a steady 5 page views a
-second on the Pi, reads take 1–5 ms at p95 and every write about 15 ms, most likely
-the commit to the USB hard disk. Results and what they show: [docs/perf.md](docs/perf.md).
+fixtures go under one test company that's deleted afterwards. The first runs found
+writes waiting on the USB hard disk, which naps after a few idle seconds and took up to
+a second to wake. With asynchronous commit ([ADR 002](docs/adr/002-asynchronous-commit.md))
+p95 dropped from 15 ms to 4 ms, creating an application from 537 ms to 4 ms, and up to
+80 page views a second (210 requests a second) nothing failed and p95 stayed near 4 ms.
+Results, method and before/after: [docs/perf.md](docs/perf.md).
 
 ## Development
 

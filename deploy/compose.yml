@@ -39,7 +39,12 @@ services:
     volumes:
       # Postgres 18 keeps data under /var/lib/postgresql/<major>/; mount the parent.
       - ${JOBTRACK_DATA_DIR:-/mnt/cnimbus/jobtrack}/postgres:/var/lib/postgresql
-    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "max_connections=30"]
+    # synchronous_commit=off: a commit returns once its WAL is written, not once the USB
+    # hard disk has it. The disk naps after ~3 s idle and takes up to ~0.8 s to wake,
+    # which every first write paid (docs/perf.md). The cost: a power cut or OS crash can
+    # lose the last ~0.6 s of commits (3 x wal_writer_delay); the database stays
+    # consistent. docs/adr/002-asynchronous-commit.md.
+    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "max_connections=30", "-c", "synchronous_commit=off"]
     healthcheck:
       # Over TCP: during first-time setup a socket-only temporary server answers first.
       test: ["CMD-SHELL", "pg_isready -q -h 127.0.0.1 -U jobtrack -d jobtrack"]

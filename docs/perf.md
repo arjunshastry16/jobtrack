@@ -62,7 +62,7 @@ Afterwards, if `jobtrack:http_errors:ratio_rate1h` and `jobtrack:http_slow:ratio
 are still near zero, end it early (`silence expire <id>`) so real alerts aren't held
 back for the rest of the 8 hours.
 
-## Baseline (2026-12-01)
+## Baseline, before step 6.2 (2026-12-01)
 
 **Setup.** Raspberry Pi 5 (4 GB). The api is capped at 1 CPU and 128 MB, Postgres at
 1 CPU and 256 MB, with its data on the USB hard disk. k6 2.4.0 ran on the Pi itself,
@@ -111,11 +111,10 @@ the client was waiting on the api, not on the tailnet or `tailscale serve`.
   and 6 over half a second, while all 89 notes finished in under 50 ms. Sent one at a
   time, a second apart, 60 creates took at most 42 ms (median 17 ms). So it only happens
   when requests overlap. The CPU is idle, so creates are waiting: on a lock, or on the
-  disk. In the same one-at-a-time run, one note took 904 ms: the disk is shared with
-  Prometheus, Grafana and Nextcloud, and sometimes stalls. Finding out which is step
-  6.2.
+  disk. In the same one-at-a-time run, one note took 904 ms. [Step 6.2](#step-62-the-disk-naps-2026-12-01)
+  found the cause: not overlap, but the disk.
 
-## Stress (2026-12-01)
+## Stress, before step 6.2 (2026-12-01)
 
 Same setup, stepping up to 80 page views a second, with the SLO alerts silenced for the
 run. **It didn't break:** 10,987 page views and 29,213 requests in 6.5 minutes, **0
@@ -144,10 +143,64 @@ Postgres at 31% of its one, `tailscaled` 20%, k6 15% and the Pi's load average 1
 Nextcloud carried on (at most 3% CPU). Its memory: api 15 MB, Postgres 71 MB.
 
 **Capacity, estimated.** Nothing ran out at 80 page views a second (210 requests a
-second), when one person busily using it makes well under one page view a second. If CPU keeps growing in line with load,
-Postgres reaches its 1-CPU cap first, at around 250 page views a second. That's an
+second), when one person busily using it makes well under one page view a second. If
+CPU keeps growing in line with load, Postgres reaches its 1-CPU cap first, at around 250 page views a second. That's an
 extrapolation, not a measurement: pushing that hard means taking most of the Pi from
 Nextcloud for minutes, so it wasn't run.
 
 The run spent none of the error budget (0 failures) and 0.08% of requests over 300 ms,
 so the silence was ended as soon as it finished.
+
+## Step 6.2: the disk naps (2026-12-01)
+
+**Finding the cause.** A second baseline run reproduced the tail (creates p95 330 ms,
+worst 697 ms; transitions and notes never over 31 ms). During it, `pg_stat_activity`
+was sampled every 50 ms. Every wait was `IO/WalSync`, a backend waiting for its
+write-ahead log to reach the disk; there were no lock waits at all, and the slowest
+(400–600 ms) were the commits of creates.
+
+What singles out creates is when they happen: a create is the first write of its page
+view, usually after a few quiet seconds, and the transition and note follow within
+milliseconds. So: single notes, written after a chosen pause (4 tries each):
+
+| Pause before the write | 0.2 s | 0.5 s | 1 s | 2 s | 3 s | 5 s | 8 s | 13 s | 20 s | 30 s |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Before (ms) | 11–15 | 13–21 | 18–20 | 11–33 | 16–**297** | 11–28 | 18–**233** | 11–**258** | 32–**764** | 14–**230** |
+| After (ms) | 1–30 | 1 | 1–3 | 1–3 | 1–2 | 1–2 | 1–2 | 1–2 | 1–3 | 1 |
+
+Before: after 2 seconds or less, never over 33 ms (16 writes); after 3 seconds or
+more, 13 of 24 took 100–760 ms. The USB hard disk (a Seagate Expansion drive) naps
+when idle and takes up to most of a second to wake, and the first commit pays for it.
+USB autosuspend isn't the cause: it's off, and the link has never suspended. The drive's
+own power settings can't be read or changed: its USB bridge rejects the commands.
+
+**The fix:** Postgres runs with `synchronous_commit=off`. A commit returns once its WAL
+is written to the operating system, and the WAL writer flushes it to the disk moments
+later, so waking the disk is off the request path. The cost: a power cut or OS crash can
+lose the last ~0.6 seconds of saved changes; the database is never left inconsistent.
+Why that trade is right here, and the options not taken:
+[ADR 002](adr/002-asynchronous-commit.md).
+
+**Before and after**, the same baseline (5 page views a second for 3 minutes):
+
+| | Before (two runs) | After |
+|---|---|---|
+| All requests: p95 / p99 | 15 / 30–32 ms | **4.1 / 5.0 ms** |
+| `POST /applications`: median / p95 / max | 19–20 / 330–537 / 697–1,046 ms | **2.7 / 3.6 / 5.1 ms** |
+| `POST …/transitions`: median / p95 | 15 / 30–31 ms | **2.4 / 2.8 ms** |
+| `POST …/notes`: median / p95 | 15 / 17–30 ms | **1.4 / 1.8 ms** |
+| Reads (e.g. the board): p95 | 4.6 ms | 4.5 ms |
+
+And the same stress run (up to 80 page views a second; 0 failed both times):
+
+| | Before | After |
+|---|---|---|
+| All requests: p95 / p99 | 19 / 39 ms | **4.2 / 9.1 ms** |
+| `POST /applications`: p99 / max | 380 / 1,141 ms | **4.4 / 14 ms** |
+| Server p95 at each step (5 to 80 page views a second) | 16–25 ms | **about 5 ms** at every step |
+| Pi CPU at 80 page views a second | 33% | 23–25% |
+
+Writes went from the slowest requests to as fast as reads, and the tail is gone. Reads
+didn't change, as expected: they never waited on the disk. The stats page is now the
+slowest route (p95 7–11 ms, growing with the number of applications); at these sizes
+that's still far inside the SLO.
