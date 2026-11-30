@@ -265,3 +265,44 @@ tests:
               description: node_exporter serves no backup metrics from the HDD. See docs/SLOs.md.
       - {eval_time: 2h, alertname: BackupMissing, exp_alerts: []}
       - {eval_time: 2h, alertname: BackupTooOld, exp_alerts: []}
+
+  # Restore tests: one passes at time 0, then none for over 8 days.
+  - interval: 5m
+    input_series:
+      - series: 'jobtrack_restore_test_last_success_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '0x2340'
+      - series: 'up{job="node", instance="node-exporter:9100"}'
+        values: '1x2340'
+    alert_rule_test:
+      - {eval_time: 193h, alertname: RestoreTestFailing, exp_alerts: []}
+      - eval_time: 193h5m
+        alertname: RestoreTestFailing
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: &restore_test
+              summary: No restore test of jobtrack's backups has passed in over a week
+              description: The weekly restore test failed, didn't run, or has never passed, so the backups may not restore. See docs/SLOs.md.
+
+  # Weekly passes: nothing fires.
+  - interval: 5m
+    input_series:
+      - series: 'jobtrack_restore_test_last_success_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '0x2015 604800x2015'
+      - series: 'up{job="node", instance="node-exporter:9100"}'
+        values: '1x4030'
+    alert_rule_test:
+      - {eval_time: 335h, alertname: RestoreTestFailing, exp_alerts: []}
+
+  # Never passed: fires after an hour, but not while node_exporter is down.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="node", instance="node-exporter:9100"}'
+        values: '1x70 0x70'
+    alert_rule_test:
+      - {eval_time: 59m, alertname: RestoreTestFailing, exp_alerts: []}
+      - eval_time: 1h
+        alertname: RestoreTestFailing
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: *restore_test
+      - {eval_time: 2h, alertname: RestoreTestFailing, exp_alerts: []}

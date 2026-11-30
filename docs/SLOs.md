@@ -149,6 +149,20 @@ ntfy message, saying which step failed.
 4. Run `~/stacks/jobtrack/backup.sh` by hand once fixed; the alert clears at the next
    scrape. More in [deploy.md](deploy.md#backups).
 
+### RestoreTestFailing
+
+No weekly restore test has passed for 8 days, so the backups may not restore. The
+failed run sent a high-priority ntfy message saying which step failed.
+
+1. `tail ~/stacks/jobtrack/restore-tests.log`: the last runs, and why the last one
+   failed. `journalctl -t jobtrack-restore-test` has the details.
+2. *schema version …, production has …*: a migration ran after the backup. Run
+   `~/stacks/jobtrack/backup.sh`, then `restore-test.sh` again.
+3. *while restoring*: the backup itself is bad. Is `BackupTooOld` firing too? Run
+   `restore-test.sh` on an older backup to find the newest good one.
+4. Re-run `~/stacks/jobtrack/restore-test.sh` once fixed; the alert clears at the next
+   scrape. More in [deploy.md](deploy.md#backups).
+
 ### PostgresDown
 
 postgres_exporter can't query the database. `docker compose ps db` and

@@ -74,7 +74,7 @@ test-deploy: ## Test deploy/deploy.sh (deploy, rollback, skip, lock) on a throwa
 	scripts/test-deploy.sh
 
 .PHONY: test-backup
-test-backup: ## Test deploy/backup.sh (rotation, restore, failures) against a throwaway database
+test-backup: ## Test deploy/backup.sh and restore-test.sh (rotation, restores, failures) against a throwaway database
 	scripts/test-backup.sh
 
 .PHONY: test

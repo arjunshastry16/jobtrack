@@ -42,8 +42,9 @@ jobs:
       # from the same pinned images as `make lint-ops`.
       - name: Lint
         run: make lint-ops
-      # backup.sh against a throwaway Postgres: rotation, a restore, the failure cases.
-      - name: Test backup.sh
+      # backup.sh and restore-test.sh against a throwaway Postgres: rotation, restores,
+      # the failure cases.
+      - name: Test backup.sh and restore-test.sh
         run: make test-backup
 
   generated:

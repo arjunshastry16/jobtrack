@@ -32,9 +32,10 @@ Everything lives in `~/stacks/jobtrack`:
 
 | File | What it is |
 |---|---|
-| `compose.yml`, `deploy.sh`, `heartbeat.sh`, `backup.sh` | Copies of the repo's [`deploy/`](../deploy) files. Re-copy them when they change. |
+| `compose.yml`, `deploy.sh`, `heartbeat.sh`, `backup.sh`, `restore-test.sh` | Copies of the repo's [`deploy/`](../deploy) files. Re-copy them when they change. |
 | `.env` (mode 600) | Image digest, database password, allowed logins, ntfy and Kuma URLs. Never committed. |
 | `deploys.log` | One line per deploy or rollback. |
+| `restore-tests.log` | One line per weekly restore test: what was restored, or why it failed. |
 | `.deploy-failed` | The digest of the last build that failed its gate. It isn't retried until `:main` moves or you pass `--force`. |
 | `.deploy.lock` | Held while a deploy runs, so cron runs never overlap. |
 
@@ -49,12 +50,14 @@ The user crontab runs:
 */2 * * * * /home/admin/stacks/jobtrack/deploy.sh 2>&1 | logger -t jobtrack-deploy
 * * * * *   /home/admin/stacks/jobtrack/heartbeat.sh 2>&1 | logger -t jobtrack-heartbeat
 30 3 * * *  /home/admin/stacks/jobtrack/backup.sh 2>&1 | logger -t jobtrack-backup
+30 4 * * 0  /home/admin/stacks/jobtrack/restore-test.sh 2>&1 | logger -t jobtrack-restore-test
 ```
 
 ## Watching it
 
 - **ntfy** (phone): every deploy, every rollback (high priority), a failed rollback
-  (urgent) and a failed backup (high priority).
+  (urgent), a failed backup (high priority), and the weekly restore test (low if it
+  passed, high if not).
 - **Uptime Kuma** (`:8443`): the *jobtrack* push monitor. `heartbeat.sh` checks `/readyz`
   from the host every minute and pushes up or down. If pushes stop, Kuma alerts anyway.
   Kuma can't poll jobtrack itself: see the comment at the top of
@@ -192,6 +195,31 @@ The backups sit on the same disk as the database, so they cover a bad migration,
 mistaken delete or a corrupt database, but not losing the USB HDD itself. Copying them
 off the Pi is the next thing to add.
 
+**The weekly restore test.** A backup nobody has restored is a hope, so
+`restore-test.sh` runs every Sunday at 04:30, an hour after that night's backup. It
+restores the newest daily backup into a throwaway Postgres (production's image, no
+network, data in memory, 512 MB cap), in one transaction that stops at the first error,
+so foreign keys are checked as the data goes in. It then checks that jobtrack's core
+tables are there and hold data, and, while production is up, that the schema version and
+the list of tables match production's. The container is removed either way. The result
+goes to ntfy, to `restore-tests.log` and to Prometheus; `RestoreTestFailing` fires when
+no test has passed for 8 days ([SLOs.md](SLOs.md#restoretestfailing)).
+
+```bash
+~/stacks/jobtrack/restore-test.sh                          # test the newest backup now
+~/stacks/jobtrack/restore-test.sh /mnt/cnimbus/jobtrack/backups/weekly/jobtrack-<date>.dump
+tail ~/stacks/jobtrack/restore-tests.log
+```
+
+An empty database fails the test on purpose: an empty backup is the failure that
+matters most.
+
+First run and drill (2026-12-01): the newest backup restored in 3 seconds (966 rows in
+9 tables, schema version 14, matching production; the container peaked at 77 MB) and a
+low-priority "passed" arrived on ntfy. Then a copy of it cut in half: `pg_restore`
+stopped at "end of file", the container was removed, and "jobtrack restore test
+failed" arrived at high priority.
+
 **Restoring.** Over the live database (stop the api so nothing writes during the
 restore, and pause deploys with `crontab -e` so cron doesn't start it again):
 
@@ -228,7 +256,11 @@ skip, `--force`, the lock, a revert, and the Kuma heartbeat.
 `make test-backup` runs `backup.sh` against a throwaway database (project
 `jobtrack-backuptest`) on 40 pretend nights in a row and checks what's kept, that a
 backup restores over a changed database, and that a failure (database down, wrong
-database, a second run at once) keeps the older backups and notifies. CI runs it too.
+database, a second run at once) keeps the older backups and notifies. It then runs
+`restore-test.sh`: it must pass the newest backup (and with production down), and fail,
+notify and clean up for a schema or table list that no longer matches production, a
+truncated backup, an empty database, another database's backup, and no backups at all.
+CI runs it too.
 
 ## Bad-build drill (2026-11-18)
 

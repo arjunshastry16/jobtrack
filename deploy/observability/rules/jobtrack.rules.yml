@@ -148,3 +148,16 @@ groups:
         annotations:
           summary: Prometheus has no record of any jobtrack backup
           description: node_exporter serves no backup metrics from the HDD. See docs/SLOs.md.
+
+      # deploy/restore-test.sh restores the newest backup every Sunday at 04:30. Two
+      # missed weeks' slack would be too much; 8 days allows one slow or late run.
+      - alert: RestoreTestFailing
+        expr: |
+          time() - max(jobtrack_restore_test_last_success_timestamp_seconds) > 8 * 86400
+          or
+          (absent(jobtrack_restore_test_last_success_timestamp_seconds) and on() up{job="node"} == 1)
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: No restore test of jobtrack's backups has passed in over a week
+          description: The weekly restore test failed, didn't run, or has never passed, so the backups may not restore. See docs/SLOs.md.

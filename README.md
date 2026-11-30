@@ -186,8 +186,11 @@ and data source, and fails if a panel uses a jobtrack metric the code doesn't ex
 db container to the USB HDD, read back in full by `pg_restore` before anything older is
 deleted. It keeps 7 daily and 4 weekly dumps, notifies ntfy when a run fails, and leaves
 metrics for node_exporter so Prometheus alerts when backups stop, even if the script
-never runs. `make test-backup` runs it on 40 pretend nights against a throwaway database,
-including a restore and the failure cases. Details: [docs/deploy.md](docs/deploy.md#backups).
+never runs. Every Sunday [`deploy/restore-test.sh`](deploy/restore-test.sh) restores the
+newest backup into a throwaway Postgres with no network and checks it against
+production: the tables, the schema version, and that there's data. `make test-backup`
+runs both against a throwaway database (40 pretend nights, a restore, and every failure
+case it should catch). Details: [docs/deploy.md](docs/deploy.md#backups).
 
 ## SLOs and alerts
 
@@ -199,8 +202,8 @@ including a restore and the failure cases. Details: [docs/deploy.md](docs/deploy
 
 The SLO alerts are multiwindow, multi-burn-rate alerts (from Google's SRE workbook): they
 fire on how fast the month's error budget is being spent, not on single errors. Alongside
-them, alerts cover the api being down, dead and stuck jobs, backups that stopped, Postgres,
-and the Pi (disk, temperature, memory). Every rule has unit tests
+them, alerts cover the api being down, dead and stuck jobs, backups that stopped or don't
+restore, Postgres, and the Pi (disk, temperature, memory). Every rule has unit tests
 ([`rules/*.test.yml`](deploy/observability/rules)) run by `promtool` in CI: the outage
 they should page for, the blip they shouldn't, when they clear. Alertmanager sends what
 fires to ntfy on my phone.
