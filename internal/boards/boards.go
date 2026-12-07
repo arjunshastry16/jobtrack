@@ -69,6 +69,13 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("boards: %s returned HTTP %d", e.Board, e.Code)
 }
 
+// IsRateLimited reports whether err (or anything it wraps) is a board's HTTP 429: it
+// wants fewer requests, so the fetch should wait a good while before trying again.
+func IsRateLimited(err error) bool {
+	var he *HTTPError
+	return errors.As(err, &he) && he.Code == http.StatusTooManyRequests
+}
+
 // tokenPattern matches the company tokens boards use in their URLs. Validating before
 // building a URL keeps odd input (slashes, "..", spaces) out of requests.
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)

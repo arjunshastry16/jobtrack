@@ -25,7 +25,8 @@ careers-page URL, filtered first (e.g. to one country) because those filters are
 client is deliberately slow and polite:
 
 - one request at a time, 5 s apart
-- it backs off when asked (HTTP 429 / `Retry-After`)
+- it backs off when asked (HTTP 429 / `Retry-After`), and a fetch still refused tries
+  again an hour later
 - it runs only in the nightly sync
 - it refuses unfiltered sites with more than 800 postings
 - nothing tries to get past bot protection
@@ -138,7 +139,7 @@ no login. Defined in [`internal/metrics`](internal/metrics/metrics.go):
 | `jobtrack_jobs_oldest_due_seconds{kind}` | How long the longest-waiting due job has waited |
 | `jobtrack_jobs_processed_total{kind,outcome}`, `jobtrack_job_duration_seconds{kind}` | Background job runs: done, retry, dead, lease lost |
 | `jobtrack_job_leases_expired_total{kind}` | Jobs recovered from a worker that died mid-job |
-| `jobtrack_board_fetches_total{board,outcome}`, `jobtrack_board_fetch_duration_seconds{board}` | Job board fetches: ok, not found, error |
+| `jobtrack_board_fetches_total{board,outcome}`, `jobtrack_board_fetch_duration_seconds{board}` | Job board fetches: ok, not found, rate limited, error |
 | `jobtrack_postings_new_total{board}` | Postings stored for the first time |
 | `jobtrack_build_info{version,goversion}` | Which build is running |
 

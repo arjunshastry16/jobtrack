@@ -13,7 +13,8 @@ import (
 
 // HandlerFunc does the work for one job. Delivery is at-least-once (a job can run again
 // if a worker dies after doing the work but before recording it), so handlers must be
-// idempotent. Return an error to retry with backoff, or Permanent(err) to give up now.
+// idempotent. Return an error to retry with backoff, RetryAfter(err, d) to retry no
+// sooner than d, or Permanent(err) to give up now.
 type HandlerFunc func(ctx context.Context, j Job) error
 
 // Outcomes of a job run, as reported to an Observer.
@@ -182,7 +183,8 @@ func (w *Worker) process(ctx context.Context, j Job) {
 		return
 	}
 
-	retryIn := Backoff(int(j.Attempt), w.cfg.BackoffBase, w.cfg.BackoffMax, w.rnd)
+	// The usual backoff, or longer if the handler asked for it (RetryAfter).
+	retryIn := max(Backoff(int(j.Attempt), w.cfg.BackoffBase, w.cfg.BackoffMax, w.rnd), RetryDelay(err))
 	dead, ferr := w.queue.Fail(recordCtx, j, err, retryIn, IsPermanent(err))
 	switch {
 	case errors.Is(ferr, ErrLeaseLost):

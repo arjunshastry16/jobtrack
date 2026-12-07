@@ -111,6 +111,36 @@ func TestWorkerRetriesThenSucceeds(t *testing.T) {
 	}
 }
 
+func TestWorkerWaitsAsLongAsRetryAfterAsks(t *testing.T) {
+	t.Parallel()
+	q, pool := newQueue(t)
+	var calls atomic.Int32
+	w := jobs.NewWorker(q, quietLogger, fastConfig) // backoff: tens of milliseconds
+	w.Handle("limited", func(context.Context, jobs.Job) error {
+		calls.Add(1)
+		return jobs.RetryAfter(errors.New("rate limited"), time.Hour)
+	})
+	id, _, _ := q.Enqueue(t.Context(), "limited", nil)
+	start := time.Now()
+	startWorker(t, w)
+
+	waitFor(t, 5*time.Second, "first attempt to fail", func() bool {
+		j := jobState(t, pool, id)
+		return j.State == "pending" && j.Attempts == 1
+	})
+	time.Sleep(200 * time.Millisecond) // the usual backoff would have run it again by now
+	j := jobState(t, pool, id)
+	if calls.Load() != 1 || j.Attempts != 1 || j.State != "pending" {
+		t.Fatalf("calls %d, attempts %d, state %s; want one attempt, then waiting", calls.Load(), j.Attempts, j.State)
+	}
+	if wait := j.RunAt.Sub(start); wait < 59*time.Minute || wait > 61*time.Minute {
+		t.Errorf("next attempt in %s, want an hour", wait)
+	}
+	if j.LastError == nil || *j.LastError != "rate limited" {
+		t.Errorf("last_error = %v, want the handler's message unchanged", j.LastError)
+	}
+}
+
 func TestWorkerDeadLettersAfterMaxAttempts(t *testing.T) {
 	t.Parallel()
 	q, pool := newQueue(t)

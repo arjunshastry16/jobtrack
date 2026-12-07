@@ -27,7 +27,8 @@ import (
 // It may break whenever Workday changes its site, and it is deliberately polite:
 //   - One request at a time across every Workday site, at least wdMinGap apart (pace.Gate).
 //   - HTTP 429 is honoured: wait for Retry-After (a minute if absent, at most five) and try
-//     again, up to wdMaxAttempts in all; then give up until the next run.
+//     again, up to wdMaxAttempts in all; then fail with the 429 (IsRateLimited), and the
+//     fetch job waits an hour before its next attempt (see package ingest).
 //   - It fetches only what the watch's URL is filtered to (e.g. one country). A site with
 //     more than wdMaxPages pages is refused up front rather than paged through.
 //   - It is meant for the nightly sync only.
@@ -153,7 +154,8 @@ func (w *Workday) fetchPage(ctx context.Context, site WorkdaySite, offset int) (
 				wait = w.retryDefault
 			}
 			if err := pace.Sleep(ctx, min(wait, w.retryCap)); err != nil {
-				return wdResponse{}, fmt.Errorf("boards: workday: waiting after 429: %w", err)
+				// Still a rate limit (IsRateLimited), and also the reason we stopped waiting.
+				return wdResponse{}, fmt.Errorf("%w; stopped waiting to retry: %w", he, err)
 			}
 			continue
 		}

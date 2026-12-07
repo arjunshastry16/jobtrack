@@ -136,6 +136,14 @@ docker compose exec db psql -U jobtrack -d jobtrack -c \
 docker compose exec db psql -U jobtrack -d jobtrack -c "DELETE FROM jobs WHERE id = <id>"
 ```
 
+**A `watch.fetch` dead with `HTTP 429`:** the board rate-limited every attempt. Each
+attempt already waited and retried for a few minutes, and the attempts were an hour apart,
+so the board refused us for over two hours. (Workday's Cloudflare front end does this
+at times: a 429 with `cf-mitigated: challenge`, a bot check that jobtrack doesn't try to
+pass.) Tomorrow's sync tries again by itself, so deleting the job is enough. If it happens
+day after day for the same watch, pause that watch: the board has stopped letting scripts
+read it. Grafana's *Job board fetches per minute* shows `rate_limited` fetches by board.
+
 ### BackupTooOld, BackupMissing
 
 The nightly backup stopped. `BackupTooOld`: the last good one is over 26 hours old (the

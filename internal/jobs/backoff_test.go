@@ -52,3 +52,17 @@ func TestPermanent(t *testing.T) {
 		t.Error("plain errors must not be permanent; Permanent(nil) must be nil")
 	}
 }
+
+func TestRetryAfter(t *testing.T) {
+	base := errors.New("rate limited")
+	r := jobs.RetryAfter(base, time.Hour)
+	if jobs.RetryDelay(r) != time.Hour || !errors.Is(r, base) || r.Error() != base.Error() {
+		t.Errorf("RetryAfter(err, 1h) = %q: delay %s, Is(base) %v", r, jobs.RetryDelay(r), errors.Is(r, base))
+	}
+	if d := jobs.RetryDelay(fmt.Errorf("handler: %w", r)); d != time.Hour {
+		t.Errorf("wrapped: delay %s, want 1h", d)
+	}
+	if jobs.RetryDelay(base) != 0 || jobs.RetryAfter(nil, time.Hour) != nil || jobs.IsPermanent(r) {
+		t.Error("plain errors have no delay; RetryAfter(nil) must be nil; RetryAfter isn't permanent")
+	}
+}

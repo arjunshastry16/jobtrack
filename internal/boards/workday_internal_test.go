@@ -3,6 +3,7 @@ package boards
 // Internal tests (package boards) so they can shrink Workday's page size and delays.
 
 import (
+	"context"
 	_ "embed" // for //go:embed
 	"encoding/json"
 	"errors"
@@ -192,6 +193,24 @@ func TestWorkdayHonours429(t *testing.T) {
 	}
 	if n := requests.Load(); n != wdMaxAttempts {
 		t.Errorf("%d requests, want %d", n, wdMaxAttempts)
+	}
+	if !IsRateLimited(err) {
+		t.Errorf("IsRateLimited(%v) = false", err)
+	}
+
+	// Out of time while waiting to retry: still reported as the rate limit it is.
+	requests.Store(0)
+	slow := fastWorkday(srv)
+	slow.retryCap = time.Minute
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	_, err = slow.Fetch(ctx, wdTestSite)
+	if !IsRateLimited(err) || !errors.Is(err, context.DeadlineExceeded) || requests.Load() != 1 {
+		t.Errorf("deadline while waiting: err = %v after %d requests, want the 429 and the deadline", err, requests.Load())
+	}
+
+	if IsRateLimited(errors.New("boards: x")) || IsRateLimited(&HTTPError{Board: "x", Code: 503}) {
+		t.Error("only HTTP 429 is a rate limit")
 	}
 }
 

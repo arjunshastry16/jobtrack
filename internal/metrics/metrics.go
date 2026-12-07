@@ -93,7 +93,7 @@ func New(version string, jobs JobCounter, logger *slog.Logger) *Metrics {
 
 		fetches: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Name: "board_fetches_total",
-			Help: "Job board fetches, by board and outcome (ok, not_found, error).",
+			Help: "Job board fetches, by board and outcome (ok, not_found, rate_limited, error).",
 		}, []string{"board", "outcome"}),
 		fetchDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: namespace, Name: "board_fetch_duration_seconds",

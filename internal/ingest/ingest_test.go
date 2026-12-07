@@ -257,6 +257,19 @@ func TestFetchErrorsAreRecordedOnTheWatch(t *testing.T) {
 	if p := f.stored(t, w)["a"]; p.removed {
 		t.Error("a failed fetch marked postings removed")
 	}
+	if d := jobs.RetryDelay(err); d != 0 {
+		t.Errorf("503: retry delay %s, want the usual backoff", d)
+	}
+
+	// Rate limited, even after the client's own retries: retried, but an hour later.
+	f.board.set(&boards.HTTPError{Board: "greenhouse", Code: 429})
+	err = f.fetch(t, w)
+	if err == nil || jobs.IsPermanent(err) || jobs.RetryDelay(err) != rateLimitedRetry {
+		t.Fatalf("429: err = %v, delay %s; want a retry in %s", err, jobs.RetryDelay(err), rateLimitedRetry)
+	}
+	if e := lastError(); e == nil || !strings.Contains(*e, "429") {
+		t.Errorf("last_error = %v, want the 429", e)
+	}
 
 	// A misconfigured watch: no point retrying.
 	f.board.set(boards.ErrBoardNotFound)
@@ -449,6 +462,10 @@ func TestFetchesAreReported(t *testing.T) {
 	f.board.set(&boards.HTTPError{Board: "greenhouse", Code: 503})
 	_ = f.fetch(t, w)
 	check("board outage", "fetch greenhouse error")
+
+	f.board.set(&boards.HTTPError{Board: "greenhouse", Code: 429})
+	_ = f.fetch(t, w)
+	check("rate limited", "fetch greenhouse rate_limited")
 
 	f.board.set(boards.ErrBoardNotFound)
 	_ = f.fetch(t, w)

@@ -45,3 +45,32 @@ func IsPermanent(err error) bool {
 	var p *permanentError
 	return errors.As(err, &p)
 }
+
+// retryAfterError asks for the next attempt to wait at least delay.
+type retryAfterError struct {
+	err   error
+	delay time.Duration
+}
+
+func (r *retryAfterError) Error() string { return r.err.Error() }
+func (r *retryAfterError) Unwrap() error { return r.err }
+
+// RetryAfter wraps err so the worker waits at least delay before the next attempt,
+// instead of just the usual backoff: for failures that retrying soon can't fix but
+// retrying later might, such as a rate limit. The attempt still counts toward the job's
+// maximum, and the error's message is unchanged.
+func RetryAfter(err error, delay time.Duration) error {
+	if err == nil {
+		return nil
+	}
+	return &retryAfterError{err: err, delay: delay}
+}
+
+// RetryDelay returns the delay RetryAfter asked for in err (or anything it wraps), or 0.
+func RetryDelay(err error) time.Duration {
+	var r *retryAfterError
+	if errors.As(err, &r) {
+		return r.delay
+	}
+	return 0
+}
