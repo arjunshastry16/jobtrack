@@ -220,6 +220,17 @@ p95 dropped from 15 ms to 4 ms, creating an application from 537 ms to 4 ms, and
 80 page views a second (210 requests a second) nothing failed and p95 stayed near 4 ms.
 Results, method and before/after: [docs/perf.md](docs/perf.md).
 
+## Game days
+
+Planned failures in production, each with a postmortem in [`docs/gamedays/`](docs/gamedays)
+and what it changed:
+
+1. [**The database goes down**](docs/gamedays/01-database-down.md): Postgres stopped for
+   6 minutes. Pages failed within 30 ms, the phone had an alert in 6 seconds, and the
+   api recovered by itself 1.5 seconds after Postgres was back, losing nothing. It found
+   a job worker flooding its log and an alert sending a false all-clear mid-outage; both
+   fixed.
+
 ## Development
 
 Requires Go 1.27+, Docker, [golangci-lint](https://golangci-lint.run/) v2, and Node 22.12+

@@ -39,10 +39,13 @@ type Observer interface {
 type Config struct {
 	Concurrency  int           // jobs processed in parallel (default 2)
 	PollInterval time.Duration // wait between claims when the queue is empty (default 1s)
-	Lease        time.Duration // how long a claimed job is reserved, unless it set its own (default 5m)
-	ReapInterval time.Duration // how often expired leases are reclaimed (default 30s)
-	BackoffBase  time.Duration // delay before the first retry (default 10s)
-	BackoffMax   time.Duration // longest retry delay (default 1h)
+	// ClaimRetryMax caps the wait between claims while claiming fails, e.g. while the
+	// database is down: the wait doubles from PollInterval up to this (default 30s).
+	ClaimRetryMax time.Duration
+	Lease         time.Duration // how long a claimed job is reserved, unless it set its own (default 5m)
+	ReapInterval  time.Duration // how often expired leases are reclaimed (default 30s)
+	BackoffBase   time.Duration // delay before the first retry (default 10s)
+	BackoffMax    time.Duration // longest retry delay (default 1h)
 	// DrainTimeout is how long jobs still running at shutdown get to finish before their
 	// context is cancelled (default 30s). A cancelled job is recorded as failed and
 	// retried later, so a long job can't hold up a restart.
@@ -57,6 +60,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.PollInterval <= 0 {
 		c.PollInterval = time.Second
+	}
+	if c.ClaimRetryMax <= 0 {
+		c.ClaimRetryMax = 30 * time.Second
 	}
 	if c.Lease <= 0 {
 		c.Lease = 5 * time.Minute
@@ -124,7 +130,13 @@ func (w *Worker) Run(ctx context.Context) {
 }
 
 // claimLoop is one worker slot: claim a job, run it, repeat.
+//
+// While claiming fails (the database is down, say), it backs off up to ClaimRetryMax and
+// logs only when the failures start and when they end. Retrying every PollInterval
+// logged 4 lines a second during game day 1 (docs/gamedays/), enough in a long outage to
+// rotate the start of the incident out of the container's logs.
 func (w *Worker) claimLoop(ctx context.Context) {
+	failures := 0
 	for ctx.Err() == nil {
 		// Claim with a context that shutdown can't interrupt halfway: a claim that commits
 		// but whose result is lost would leave the job locked until its lease expires.
@@ -132,9 +144,19 @@ func (w *Worker) claimLoop(ctx context.Context) {
 		claimed, err := w.queue.Claim(claimCtx, 1, w.cfg.Lease)
 		cancel()
 		if err != nil {
-			w.logger.Warn("claiming jobs failed", "err", err)
-			sleep(ctx, w.cfg.PollInterval)
+			failures++
+			wait := Backoff(failures, w.cfg.PollInterval, w.cfg.ClaimRetryMax, w.rnd)
+			if failures == 1 {
+				w.logger.Warn("claiming jobs failed; backing off until it works again", "err", err)
+			} else {
+				w.logger.Debug("claiming jobs still failing", "err", err, "failures", failures, "retry_in", wait.String())
+			}
+			sleep(ctx, wait)
 			continue
+		}
+		if failures > 0 {
+			w.logger.Info("claiming jobs works again", "failures", failures)
+			failures = 0
 		}
 		if len(claimed) == 0 {
 			sleep(ctx, w.cfg.PollInterval)

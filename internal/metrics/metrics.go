@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"runtime"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -177,6 +178,10 @@ type queueCollector struct {
 	logger    *slog.Logger
 	count     *prometheus.Desc
 	oldestDue *prometheus.Desc
+
+	mu     sync.Mutex // scrapes can overlap
+	last   []store.CountJobsRow
+	lastAt time.Time // when last was read; zero until a query has worked
 }
 
 func newQueueCollector(jobs JobCounter, logger *slog.Logger) *queueCollector {
@@ -200,11 +205,31 @@ func (c *queueCollector) Collect(ch chan<- prometheus.Metric) {
 	ctx, cancel := context.WithTimeout(context.Background(), queueQueryTimeout)
 	defer cancel()
 	rows, err := c.jobs.CountJobs(ctx)
-	if err != nil {
-		// The rest of the scrape still works; the queue's series go missing, which an
-		// absent() alert can catch.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case err == nil:
+		c.last, c.lastAt = rows, time.Now()
+	case c.lastAt.IsZero():
+		// Nothing to fall back on: the queue's series are missing from this scrape (the
+		// rest of it still works).
 		c.logger.Warn("metrics: counting jobs failed", "err", err)
 		return
+	default:
+		// Usually the database is down (PostgresDown says so), and then nothing can change
+		// the queue. Report what it last held instead of letting the series vanish: that
+		// would resolve DeadJobs during the outage and fire it again afterwards (game day
+		// 1, docs/gamedays/). Due jobs that were waiting have waited longer since.
+		age := time.Since(c.lastAt)
+		c.logger.Warn("metrics: counting jobs failed; reporting the last counts", "err", err,
+			"counted", age.Round(time.Second).String()+" ago")
+		rows = make([]store.CountJobsRow, len(c.last))
+		copy(rows, c.last)
+		for i := range rows {
+			if rows[i].OldestDueSeconds > 0 {
+				rows[i].OldestDueSeconds += age.Seconds()
+			}
+		}
 	}
 	counts := map[string]map[string]int64{}
 	oldest := map[string]float64{}

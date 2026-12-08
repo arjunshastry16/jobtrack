@@ -20,7 +20,8 @@ import (
 
 var quietLogger = slog.New(slog.DiscardHandler)
 
-// fakeJobs is a JobCounter that returns fixed rows, or an error.
+// fakeJobs is a JobCounter that returns fixed rows, or an error. Pass a pointer to
+// change them between scrapes.
 type fakeJobs struct {
 	rows []store.CountJobsRow
 	err  error
@@ -129,6 +130,42 @@ func TestQueueQueryFailureKeepsTheRestOfTheScrape(t *testing.T) {
 		t.Error("queue metrics reported although the query failed")
 	}
 	hasLine(t, text, `jobtrack_http_requests_total{code="200",route="GET /healthz"} 1`)
+}
+
+func TestQueueQueryFailureReportsTheLastCounts(t *testing.T) {
+	f := &fakeJobs{rows: []store.CountJobsRow{
+		{Kind: "watch.fetch", State: "dead", Jobs: 6},
+		{Kind: "watch.fetch", State: "pending", Jobs: 2}, // none due yet
+		{Kind: "reminder.follow_up", State: "pending", Jobs: 1, OldestDueSeconds: 42.5},
+	}}
+	m := metrics.New("abc1234", f, quietLogger)
+	start := time.Now()
+	scrape(t, m)
+
+	// The database goes down: the dead jobs are still there, so DeadJobs stays firing,
+	// and the waiting reminder has waited longer; jobs not yet due still aren't waiting.
+	f.rows, f.err = nil, errors.New("database down")
+	var text string
+	for range 2 { // each failed scrape ages the last counts afresh, not the previous scrape's
+		time.Sleep(50 * time.Millisecond)
+		text = scrape(t, m)
+	}
+	waited := time.Since(start).Seconds()
+	hasLine(t, text, `jobtrack_jobs{kind="watch.fetch",state="dead"} 6`)
+	hasLine(t, text, `jobtrack_jobs{kind="watch.fetch",state="pending"} 2`)
+	hasLine(t, text, `jobtrack_jobs{kind="reminder.follow_up",state="pending"} 1`)
+	hasLine(t, text, `jobtrack_jobs_oldest_due_seconds{kind="watch.fetch"} 0`)
+	if got := sample(t, text, `jobtrack_jobs_oldest_due_seconds{kind="reminder.follow_up"}`); got < 42.5+0.1 || got > 42.5+waited {
+		t.Errorf("oldest due reminder = %vs, want 42.5s plus the %.3fs since it was counted", got, waited)
+	}
+
+	// Back up: fresh counts again.
+	f.rows, f.err = []store.CountJobsRow{{Kind: "watch.fetch", State: "done", Jobs: 1}}, nil
+	text = scrape(t, m)
+	hasLine(t, text, `jobtrack_jobs{kind="watch.fetch",state="dead"} 0`)
+	if strings.Contains(text, `kind="reminder.follow_up"`) {
+		t.Error("counts from before the outage were reported after a query worked")
+	}
 }
 
 // TestQueueMetricsFromPostgres runs the real CountJobs query: counts by kind and state,

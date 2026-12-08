@@ -13,9 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/arjunshastry16/jobtrack/internal/jobs"
+	"github.com/arjunshastry16/jobtrack/internal/store"
 )
 
 // fastConfig makes the worker react in milliseconds so tests run quickly.
@@ -139,6 +141,86 @@ func TestWorkerWaitsAsLongAsRetryAfterAsks(t *testing.T) {
 	if j.LastError == nil || *j.LastError != "rate limited" {
 		t.Errorf("last_error = %v, want the handler's message unchanged", j.LastError)
 	}
+}
+
+// logCounter is a slog.Handler that counts records by message, and keeps the longest
+// retry_in it was told.
+type logCounter struct {
+	mu         sync.Mutex
+	msgs       map[string]int
+	maxRetryIn time.Duration
+}
+
+func (l *logCounter) Enabled(context.Context, slog.Level) bool { return true }
+func (l *logCounter) WithAttrs([]slog.Attr) slog.Handler       { return l }
+func (l *logCounter) WithGroup(string) slog.Handler            { return l }
+func (l *logCounter) Handle(_ context.Context, r slog.Record) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.msgs[r.Message]++
+	r.Attrs(func(a slog.Attr) bool {
+		if d, err := time.ParseDuration(a.Value.String()); a.Key == "retry_in" && err == nil {
+			l.maxRetryIn = max(l.maxRetryIn, d)
+		}
+		return true
+	})
+	return nil
+}
+
+func (l *logCounter) count(msg string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.msgs[msg]
+}
+
+func TestWorkerBacksOffWhileTheDatabaseIsDown(t *testing.T) {
+	t.Parallel()
+	q, pool := newQueue(t)
+	id, _, _ := q.Enqueue(t.Context(), "greet", nil)
+
+	// The worker's own pool can't open connections while down is set.
+	var down atomic.Bool
+	down.Store(true)
+	cfg := pool.Config()
+	cfg.BeforeConnect = func(context.Context, *pgx.ConnConfig) error {
+		if down.Load() {
+			return errors.New("database down")
+		}
+		return nil
+	}
+	flaky, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(flaky.Close)
+
+	logs := &logCounter{msgs: map[string]int{}}
+	c := fastConfig // 2 slots polling every 10ms
+	c.ClaimRetryMax = 100 * time.Millisecond
+	w := jobs.NewWorker(jobs.New(store.New(flaky)), slog.New(logs), c)
+	w.Handle("greet", func(context.Context, jobs.Job) error { return nil })
+	startWorker(t, w)
+
+	time.Sleep(500 * time.Millisecond)
+	// Without backoff each slot would try 50 times; doubling from 10ms to 100ms is ~8.
+	tries := logs.count("claiming jobs failed; backing off until it works again") + logs.count("claiming jobs still failing")
+	if n := logs.count("claiming jobs failed; backing off until it works again"); n != c.Concurrency {
+		t.Errorf("%d warnings, want one per slot (%d)", n, c.Concurrency)
+	}
+	if tries < 2*c.Concurrency || tries > 12*c.Concurrency {
+		t.Errorf("%d claims in 500ms, want a few per slot, backing off", tries)
+	}
+	logs.mu.Lock()
+	longest := logs.maxRetryIn
+	logs.mu.Unlock()
+	if longest <= c.PollInterval || longest > c.ClaimRetryMax {
+		t.Errorf("longest wait between claims %s, want it to grow from %s up to %s", longest, c.PollInterval, c.ClaimRetryMax)
+	}
+
+	// Back up: the job runs within the longest backoff, and each slot says it recovered.
+	down.Store(false)
+	waitFor(t, 2*time.Second, "job done", stateIs(t, pool, id, "done"))
+	waitFor(t, time.Second, "recovery logged", func() bool { return logs.count("claiming jobs works again") == c.Concurrency })
 }
 
 func TestWorkerDeadLettersAfterMaxAttempts(t *testing.T) {

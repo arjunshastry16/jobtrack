@@ -95,6 +95,11 @@ when it started. Check, in order:
    [deploy.md](deploy.md#migrations-and-rollback).
 3. The api's logs: `docker compose logs --since 1h api | grep '"level":"ERROR"'`.
 
+After a fix, the fast alert can stay up for about 30 minutes (its 6 h / 30 min windows
+still contain the failures), and the slow one can then fire and stay for up to 6 hours:
+with so little traffic, even a few minutes of failures are a large share of every
+window. Check that *Requests by status* shows no new 5xx; if so, it's the past outage.
+
 ### LatencyBudgetBurningFast, LatencyBudgetBurningSlowly
 
 Requests are slow. The **jobtrack** dashboard's *p95 response time by route* says
@@ -173,9 +178,30 @@ failed run sent a high-priority ntfy message saying which step failed.
 
 ### PostgresDown
 
-postgres_exporter can't query the database. `docker compose ps db` and
-`docker compose logs --tail 50 db` in `~/stacks/jobtrack`. Is `/mnt/cnimbus` mounted
-(the data lives there)?
+postgres_exporter can't query the database, so jobtrack can't either: every page fails
+with a 500, and Kuma's "jobtrack Down" will have arrived first. ErrorBudgetBurningFast
+usually fires alongside. Game day 1 ([docs/gamedays/01-database-down.md](gamedays/01-database-down.md))
+is what this looks like.
+
+In `~/stacks/jobtrack`:
+
+1. **Is it running?** `docker compose ps db`. If it exited, why:
+   `docker inspect -f '{{.State.ExitCode}} OOMKilled={{.State.OOMKilled}}' jobtrack-db-1`
+   and `docker compose logs --tail 50 db`.
+2. **Is its disk there?** The data is on `/mnt/cnimbus`: `findmnt /mnt/cnimbus` and
+   `df -h /mnt/cnimbus` (a full disk stops Postgres too; see DiskAlmostFull).
+3. **Start it:** `docker compose up -d db`. It's ready within seconds (healthy in
+   `docker compose ps`); it may first replay its write-ahead log, which takes longer
+   after a crash than after a clean stop.
+4. **Don't restart the api.** It reconnects by itself: within 1.5 s in the drill.
+   Check `curl -s localhost:8090/readyz` answers `"status":"ready"` and that the
+   worker logged `claiming jobs works again`.
+5. **If Postgres won't start** (corrupt data, or the disk is gone for good), restore the
+   newest backup: [deploy.md](deploy.md#backups).
+
+Nothing in the queue is lost while the database is down: jobs that came due wait, and
+run once it's back. DeadJobs, JobsStuck and ReminderLate keep their last values during
+the outage rather than resolving.
 
 ### DiskAlmostFull
 
