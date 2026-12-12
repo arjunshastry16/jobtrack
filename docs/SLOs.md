@@ -112,6 +112,18 @@ Prometheus can't reach the api. Uptime Kuma's heartbeat alerts for the same thin
 `docker compose ps` and `docker compose logs --tail 50 api` in `~/stacks/jobtrack`. If
 a deploy was rolling back, it ends within a minute or two.
 
+If the api crashed (`Exited (137)`: killed, or `OOMKilled` in `docker inspect`), Docker
+restarts it by itself. But a `docker stop` or `docker kill` counts as stopped by hand, and
+then nothing restarts it: `docker compose up -d api`. Either way, nothing is lost:
+
+- A job the dead api was running stays `running` until its lease ends (5 minutes; 20 for
+  board fetches), then the next api requeues it and runs it again. The log says
+  `job lease expired; requeued`, and `jobtrack_job_leases_expired_total` counts these.
+  The attempt the crash cut short counts towards the job's limit.
+- Its half-done database work is rolled back. A query still running when it died stops
+  within 10 s (`client_connection_check_interval`), releasing its locks
+  ([game day 2](gamedays/02-worker-killed.md)).
+
 ### ReminderLate
 
 A follow-up reminder is more than 10 minutes late, so the workers aren't keeping up or
@@ -141,13 +153,15 @@ docker compose exec db psql -U jobtrack -d jobtrack -c \
 docker compose exec db psql -U jobtrack -d jobtrack -c "DELETE FROM jobs WHERE id = <id>"
 ```
 
-**A `watch.fetch` dead with `HTTP 429`:** the board rate-limited every attempt. Each
-attempt already waited and retried for a few minutes, and the attempts were an hour apart,
-so the board refused us for over two hours. (Workday's Cloudflare front end does this
-at times: a 429 with `cf-mitigated: challenge`, a bot check that jobtrack doesn't try to
-pass.) Tomorrow's sync tries again by itself, so deleting the job is enough. If it happens
-day after day for the same watch, pause that watch: the board has stopped letting scripts
-read it. Grafana's *Job board fetches per minute* shows `rate_limited` fetches by board.
+**A `watch.fetch` dead with `HTTP 429` or `a bot check`:** the board refused every
+attempt, and the attempts were an hour apart, so it refused us for over two hours. A 429
+is a rate limit; each attempt already waited and retried it for a few minutes. A bot check
+is a web page instead of the JSON (`... with a bot check (cf-mitigated: challenge)` or
+`... with a web page (text/html)`): Workday's Cloudflare front end serves its "Security
+Check" page at times, and jobtrack doesn't try to pass it. Tomorrow's sync tries again by
+itself, so deleting the job is enough. If it happens day after day for the same watch,
+pause that watch: the board has stopped letting scripts read it. Grafana's *Job board
+fetches per minute* shows `rate_limited` and `blocked` fetches by board.
 
 ### BackupTooOld, BackupMissing
 

@@ -25,8 +25,8 @@ careers-page URL, filtered first (e.g. to one country) because those filters are
 client is deliberately slow and polite:
 
 - one request at a time, 5 s apart
-- it backs off when asked (HTTP 429 / `Retry-After`), and a fetch still refused tries
-  again an hour later
+- it backs off when asked (HTTP 429 / `Retry-After`), and a fetch still refused, or
+  answered with a bot check page, tries again an hour later
 - it runs only in the nightly sync
 - it refuses unfiltered sites with more than 800 postings
 - nothing tries to get past bot protection
@@ -230,6 +230,11 @@ and what it changed:
    api recovered by itself 1.5 seconds after Postgres was back, losing nothing. It found
    a job worker flooding its log and an alert sending a false all-clear mid-outage; both
    fixed.
+2. [**The api is killed mid-job**](docs/gamedays/02-worker-killed.md): SIGKILL while a
+   board fetch was inside its database transaction. The transaction rolled back whole,
+   and the job ran again once its lease ran out, storing nothing twice. It found a
+   bot-check page using up a fetch's retries in 25 seconds, and a killed client's query
+   holding its locks in Postgres; both fixed.
 
 ## Development
 

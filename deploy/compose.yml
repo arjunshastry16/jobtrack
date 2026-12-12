@@ -44,7 +44,13 @@ services:
     # which every first write paid (docs/perf.md). The cost: a power cut or OS crash can
     # lose the last ~0.6 s of commits (3 x wal_writer_delay); the database stays
     # consistent. docs/adr/002-asynchronous-commit.md.
-    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "max_connections=30", "-c", "synchronous_commit=off"]
+    #
+    # client_connection_check_interval=10s: while a query runs, check every 10 s that its
+    # client is still there. Without it, a query from an api that was killed keeps running,
+    # holding its transaction's locks, until it finishes (game day 2: one waiting on a
+    # lock lingered until that lock was released).
+    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "max_connections=30", "-c", "synchronous_commit=off",
+              "-c", "client_connection_check_interval=10s"]
     healthcheck:
       # Over TCP: during first-time setup a socket-only temporary server answers first.
       test: ["CMD-SHELL", "pg_isready -q -h 127.0.0.1 -U jobtrack -d jobtrack"]

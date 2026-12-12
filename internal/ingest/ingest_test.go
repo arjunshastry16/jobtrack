@@ -271,6 +271,16 @@ func TestFetchErrorsAreRecordedOnTheWatch(t *testing.T) {
 		t.Errorf("last_error = %v, want the 429", e)
 	}
 
+	// A bot check instead of JSON: also retried an hour later, not in seconds.
+	f.board.set(&boards.PageError{Board: "workday", Code: 200, ContentType: "text/html"})
+	err = f.fetch(t, w)
+	if err == nil || jobs.IsPermanent(err) || jobs.RetryDelay(err) != rateLimitedRetry {
+		t.Fatalf("bot check: err = %v, delay %s; want a retry in %s", err, jobs.RetryDelay(err), rateLimitedRetry)
+	}
+	if e := lastError(); e == nil || !strings.Contains(*e, "instead of JSON") {
+		t.Errorf("last_error = %v, want the bot check", e)
+	}
+
 	// A misconfigured watch: no point retrying.
 	f.board.set(boards.ErrBoardNotFound)
 	if err := f.fetch(t, w); !jobs.IsPermanent(err) {
@@ -466,6 +476,10 @@ func TestFetchesAreReported(t *testing.T) {
 	f.board.set(&boards.HTTPError{Board: "greenhouse", Code: 429})
 	_ = f.fetch(t, w)
 	check("rate limited", "fetch greenhouse rate_limited")
+
+	f.board.set(&boards.PageError{Board: "greenhouse", Code: 403, Challenge: true})
+	_ = f.fetch(t, w)
+	check("bot check", "fetch greenhouse blocked")
 
 	f.board.set(boards.ErrBoardNotFound)
 	_ = f.fetch(t, w)

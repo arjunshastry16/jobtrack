@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -51,9 +52,12 @@ func TestEverySupportedBoardIsConformanceTested(t *testing.T) {
 	}
 }
 
-func statusServer(t *testing.T, status int, body string) *httptest.Server {
+func statusServer(t *testing.T, status int, body string, headers ...string) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		for i := 0; i+1 < len(headers); i += 2 {
+			w.Header().Set(headers[i], headers[i+1])
+		}
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(body))
 	}))
@@ -75,15 +79,34 @@ func TestBoardConformance(t *testing.T) {
 				t.Errorf("404: err = %v, want ErrBoardNotFound", err)
 			}
 
-			// Other bad statuses: HTTPError with the code.
+			// Other bad statuses: HTTPError with the code, even with an HTML error page.
 			var he *boards.HTTPError
-			if _, err := impl.make(statusServer(t, 503, "busy").URL).Fetch(ctx, impl.token); !errors.As(err, &he) || he.Code != 503 {
+			if _, err := impl.make(statusServer(t, 503, "<html>busy</html>").URL).Fetch(ctx, impl.token); !errors.As(err, &he) || he.Code != 503 {
 				t.Errorf("503: err = %v, want HTTPError 503", err)
 			}
 
-			// Not JSON.
-			if _, err := impl.make(statusServer(t, 200, "<html>maintenance</html>").URL).Fetch(ctx, impl.token); err == nil {
-				t.Error("HTML body accepted")
+			// A web page instead of JSON (game day 2: Workday's Cloudflare served its
+			// "Security Check" page): a PageError, so the fetch waits rather than
+			// spending its attempts in seconds. Go labels this body text/html.
+			var pe *boards.PageError
+			_, err := impl.make(statusServer(t, 200, "<!DOCTYPE html><html>Security Check</html>").URL).Fetch(ctx, impl.token)
+			if !errors.As(err, &pe) || pe.Code != 200 || pe.Challenge || !boards.IsBlocked(err) || boards.IsRateLimited(err) {
+				t.Errorf("HTML 200: err = %v, want PageError 200", err)
+			}
+			// A Cloudflare challenge says so in a header, whatever the status.
+			_, err = impl.make(statusServer(t, 403, "<html></html>", "Cf-Mitigated", "challenge").URL).Fetch(ctx, impl.token)
+			if !errors.As(err, &pe) || pe.Code != 403 || !pe.Challenge || !strings.Contains(err.Error(), "cf-mitigated") {
+				t.Errorf("challenge 403: err = %v, want PageError 403 with Challenge", err)
+			}
+			// Even as a 429: a challenge isn't a rate limit worth the client's quick retries.
+			_, err = impl.make(statusServer(t, 429, "<html></html>", "Cf-Mitigated", "challenge").URL).Fetch(ctx, impl.token)
+			if !errors.As(err, &pe) || pe.Code != 429 || boards.IsRateLimited(err) {
+				t.Errorf("challenge 429: err = %v, want PageError 429", err)
+			}
+			// Other bodies that aren't JSON are just errors: retried as usual.
+			_, err = impl.make(statusServer(t, 200, "not json", "Content-Type", "application/json").URL).Fetch(ctx, impl.token)
+			if err == nil || boards.IsBlocked(err) {
+				t.Errorf("bad JSON: err = %v, want an error that isn't IsBlocked", err)
 			}
 
 			// Invalid tokens are rejected before any request.

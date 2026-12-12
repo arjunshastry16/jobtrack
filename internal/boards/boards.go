@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -76,6 +77,32 @@ func IsRateLimited(err error) bool {
 	return errors.As(err, &he) && he.Code == http.StatusTooManyRequests
 }
 
+// PageError means the board answered with a web page instead of JSON: a bot check (such
+// as Cloudflare's "Security Check" page, marked by a cf-mitigated: challenge header), a
+// maintenance page or a login wall. Asking again within seconds gets the same page, so a
+// fetch should wait a good while, as for a 429; and a challenge, even one sent as a 429,
+// isn't worth the client's own quick retries. jobtrack never tries to get past one.
+type PageError struct {
+	Board       string
+	Code        int
+	ContentType string
+	Challenge   bool // the response had cf-mitigated: challenge
+}
+
+func (e *PageError) Error() string {
+	if e.Challenge {
+		return fmt.Sprintf("boards: %s answered HTTP %d with a bot check (cf-mitigated: challenge) instead of JSON", e.Board, e.Code)
+	}
+	return fmt.Sprintf("boards: %s answered HTTP %d with a web page (%s) instead of JSON: a bot check or maintenance page", e.Board, e.Code, e.ContentType)
+}
+
+// IsBlocked reports whether err (or anything it wraps) is a PageError: the board served
+// a bot check or other web page instead of its API.
+func IsBlocked(err error) bool {
+	var pe *PageError
+	return errors.As(err, &pe)
+}
+
 // tokenPattern matches the company tokens boards use in their URLs. Validating before
 // building a URL keeps odd input (slashes, "..", spaces) out of requests.
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
@@ -128,8 +155,10 @@ func getJSON(ctx context.Context, client *http.Client, board, url string) (io.Re
 	return doJSON(client, board, req)
 }
 
-// doJSON sends req and returns the (size-limited) body if the status is 200; a 404 is
-// ErrBoardNotFound and anything else an *HTTPError.
+// doJSON sends req and returns the (size-limited) body if the status is 200 and the body
+// isn't a web page. A web page (an HTML 200, or a Cloudflare challenge with any status,
+// 429 included) is a *PageError, a 404 ErrBoardNotFound, and any other bad status an
+// *HTTPError.
 func doJSON(client *http.Client, board string, req *http.Request) (io.ReadCloser, error) {
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", userAgent)
@@ -138,19 +167,30 @@ func doJSON(client *http.Client, board string, req *http.Request) (io.ReadCloser
 	if err != nil {
 		return nil, fmt.Errorf("boards: %s: %w", board, err)
 	}
-	switch resp.StatusCode {
-	case http.StatusOK:
+	ct := resp.Header.Get("Content-Type")
+	challenge := strings.EqualFold(resp.Header.Get("cf-mitigated"), "challenge")
+	switch {
+	case challenge || (resp.StatusCode == http.StatusOK && isHTML(ct)):
+		_ = resp.Body.Close()
+		return nil, &PageError{Board: board, Code: resp.StatusCode, ContentType: ct, Challenge: challenge}
+	case resp.StatusCode == http.StatusOK:
 		return struct {
 			io.Reader
 			io.Closer
 		}{io.LimitReader(resp.Body, maxResponseBytes), resp.Body}, nil
-	case http.StatusNotFound:
+	case resp.StatusCode == http.StatusNotFound:
 		_ = resp.Body.Close()
 		return nil, ErrBoardNotFound
-	default:
-		_ = resp.Body.Close()
-		return nil, &HTTPError{Board: board, Code: resp.StatusCode, RetryAfter: retryAfter(resp.Header.Get("Retry-After"), time.Now())}
 	}
+	_ = resp.Body.Close()
+	return nil, &HTTPError{Board: board, Code: resp.StatusCode, RetryAfter: retryAfter(resp.Header.Get("Retry-After"), time.Now())}
+}
+
+// isHTML reports whether a Content-Type header is an HTML page. Only HTML counts: some
+// APIs label their JSON loosely (text/plain), and the JSON decoder rejects anything else.
+func isHTML(contentType string) bool {
+	mt, _, err := mime.ParseMediaType(contentType)
+	return err == nil && (mt == "text/html" || mt == "application/xhtml+xml")
 }
 
 // retryAfter parses a Retry-After header: delay-seconds or an HTTP date. 0 if absent or invalid.

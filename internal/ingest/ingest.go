@@ -38,10 +38,12 @@ const (
 	fetchLease = 20 * time.Minute
 	// Fewer tries than the default: tomorrow's sync tries again anyway.
 	fetchMaxAttempts = 3
-	// rateLimitedRetry is how long a fetch that a board rate-limited (HTTP 429) waits
-	// before its next attempt. The board clients already wait and retry for a few minutes,
-	// so the usual backoff (seconds) would only meet the same limit again. An hour apart,
-	// the three attempts span over two hours.
+	// rateLimitedRetry is how long a fetch that a board rate-limited (HTTP 429) or
+	// answered with a bot check waits before its next attempt. The board clients already
+	// wait and retry a 429 for a few minutes, and a bot check comes back for a while, so
+	// the usual backoff (seconds) would only meet the same refusal again: game day 2 saw
+	// all three attempts of a fetch spent in 25 seconds. An hour apart, the three attempts
+	// span over two hours.
 	rateLimitedRetry = time.Hour
 	// boardGap spaces out fetches from the same board; together with the gate allowing
 	// one fetch per board at a time, that's the per-host rate limit.
@@ -66,6 +68,7 @@ const (
 	OutcomeOK          = "ok"
 	OutcomeNotFound    = "not_found"    // the board has no such company: the watch is wrong
 	OutcomeRateLimited = "rate_limited" // HTTP 429, even after the client waited and retried
+	OutcomeBlocked     = "blocked"      // a bot check or other web page instead of JSON
 	OutcomeError       = "error"        // anything else: HTTP errors, timeouts, bad responses
 )
 
@@ -187,6 +190,7 @@ func (s *Service) HandleFetch(ctx context.Context, j jobs.Job) error {
 	})
 	notFound := errors.Is(err, boards.ErrBoardNotFound)
 	rateLimited := boards.IsRateLimited(err)
+	blocked := boards.IsBlocked(err)
 	if err != nil {
 		// Keep the error on the watch where the user can see it, then let the job retry
 		// (or give up now, if retrying can't help). A fetch cut short by shutdown isn't
@@ -199,6 +203,8 @@ func (s *Service) HandleFetch(ctx context.Context, j jobs.Job) error {
 				outcome = OutcomeNotFound
 			case rateLimited:
 				outcome = OutcomeRateLimited
+			case blocked:
+				outcome = OutcomeBlocked
 			}
 			s.cfg.Observer.FetchFinished(w.Board, outcome, fetchTook)
 		}
@@ -206,8 +212,8 @@ func (s *Service) HandleFetch(ctx context.Context, j jobs.Job) error {
 		switch {
 		case notFound:
 			return jobs.Permanent(err)
-		case rateLimited:
-			return jobs.RetryAfter(err, rateLimitedRetry) // wait out the limit
+		case rateLimited, blocked:
+			return jobs.RetryAfter(err, rateLimitedRetry) // wait out the limit or bot check
 		}
 		return err
 	}
