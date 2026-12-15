@@ -12,7 +12,7 @@
 # proposes updates once they've been out for two weeks.
 
 # --- web app: Vite + React, built to static files ---
-FROM --platform=$BUILDPLATFORM node:26.13.1-trixie-slim@sha256:e6bedef217677b276c591795e169840edd9096dbf13f29df8ef8d1856b8820bc AS web
+FROM --platform=$BUILDPLATFORM node:26.14.0-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json web/.npmrc ./
 # Exactly the locked versions; install scripts are off (web/.npmrc).
@@ -22,7 +22,7 @@ COPY web/ ./
 RUN npm run build
 
 # --- Go binary ---
-FROM --platform=$BUILDPLATFORM golang:1.27.4-trixie@sha256:f18c3d73a184fb0582828510722e723b63a93f7188d11dd223d9be6f6880e65d AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS build
 WORKDIR /src
 # Modules first: this layer is reused until go.mod or go.sum change.
 COPY go.mod go.sum ./
@@ -37,7 +37,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     go build -tags webui -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/jobtrack ./cmd/api
 
 # --- runtime: no shell, no package manager, just CA certificates and the binary ---
-FROM gcr.io/distroless/static-debian13:nonroot@sha256:aafe993665bf6200db38a02c11a9351e782a84b6a45e7f33b6695638c88e3931
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=build /out/jobtrack /jobtrack
 # nonroot is uid 65532: the service never runs as root.
 USER nonroot:nonroot
