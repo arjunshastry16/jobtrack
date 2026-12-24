@@ -158,9 +158,9 @@ attempt, and the attempts were an hour apart, so it refused us for over two hour
 is a rate limit; each attempt already waited and retried it for a few minutes. A bot check
 is a web page instead of the JSON (`... with a bot check (cf-mitigated: challenge)` or
 `... with a web page (text/html)`): Workday's Cloudflare front end serves its "Security
-Check" page at times, and jobtrack doesn't try to pass it. Tomorrow's sync tries again by
-itself, so deleting the job is enough. If it happens day after day for the same watch,
-pause that watch: the board has stopped letting scripts read it. Grafana's *Job board
+Check" page at times, and jobtrack doesn't try to pass it. Deleting the job is enough:
+that also frees its once-a-day key, so the next hourly sync (or the api's next start) queues
+it again the same day. If it happens day after day for the same watch, pause that watch: the board has stopped letting scripts read it. Grafana's *Job board
 fetches per minute* shows `rate_limited` and `blocked` fetches by board.
 
 ### BackupTooOld, BackupMissing
@@ -252,9 +252,11 @@ is `secrets/ntfy_url` right? Re-running `./setup.sh` rewrites it.
 
 ## What isn't covered
 
-- **Prometheus or Alertmanager themselves down:** nothing alerts. Uptime Kuma's
-  heartbeat still catches jobtrack itself being down; a heartbeat for the monitoring
-  stack would close the gap.
+- **Alertmanager itself down:** Prometheus sees it (TargetDown) but has no way to say so.
+  Prometheus itself down is covered from outside: `heartbeat.sh` checks its container every
+  minute and tells Uptime Kuma, whose alert reads `monitoring is down`. That was added after
+  Prometheus stayed down unnoticed for 9 days ([game day 3](gamedays/03-bad-migration.md));
+  `docker compose up -d prometheus` in `~/stacks/observability` starts it.
 - **ntfy.sh down:** alerts are lost (Alertmanager retries for a while).
 - **Low traffic:** with about 180 requests an hour, one failed request is 0.6% of an
   hour. The long windows and `for` durations keep single failures from paging.

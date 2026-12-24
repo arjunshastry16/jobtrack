@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# smoke-image.sh IMAGE [VERSION]
+# smoke-image.sh IMAGE [VERSION [PREVIOUS_IMAGE]]
 #
 # Starts a jobtrack image against a throwaway Postgres and checks that it really works:
 # migrations apply, the server becomes ready, the login check holds, the API stores and
 # returns data, the web app is embedded, and it shuts down cleanly. Release CI runs it
 # before an image may become :main; it runs the same on the Pi.
+#
+# With PREVIOUS_IMAGE, it then runs that release on the database IMAGE just migrated.
+# deploy.sh's rollback leaves exactly that behind (old code, new schema), so a migration
+# the previous release can't live with, like a renamed column, fails here instead of in
+# production (docs/gamedays/03-bad-migration.md). Queries fail on a missing column even
+# with no rows, so asking for each page once is enough to find one.
 #
 # Everything runs on a private Docker network; the app's port is published on
 # 127.0.0.1 only, on a random free port. All containers and the network are removed on
@@ -13,6 +19,7 @@ set -euo pipefail
 
 image=${1:?usage: smoke-image.sh IMAGE [VERSION]}
 want_version=${2:-}
+previous=${3:-}
 
 # Same Postgres as CI's tests and the dev database.
 postgres_image=postgres:18.7-alpine3.24
@@ -58,23 +65,21 @@ docker run --rm --network "$net" -e JOBTRACK_DATABASE_URL="$db_url" "$image" mig
 	fail "migrations still pending after up"
 
 echo "- start the server"
-docker run -d --name "$app" --network "$net" -p 127.0.0.1::8090 -p 127.0.0.1::9091 \
-	--read-only --cap-drop ALL --security-opt no-new-privileges --memory 128m \
-	-e JOBTRACK_DATABASE_URL="$db_url" -e JOBTRACK_ALLOWED_LOGINS="$login" \
-	-e JOBTRACK_METRICS_ADDR=0.0.0.0:9091 "$image" >/dev/null
-base="http://$(docker port "$app" 8090/tcp | head -n 1)"
-metrics="http://$(docker port "$app" 9091/tcp | head -n 1)/metrics"
-
-# The image's own health check, run by hand rather than waiting for Docker's interval.
-ready=
-for _ in $(seq 30); do
-	if docker exec "$app" /jobtrack healthcheck 2>/dev/null; then
-		ready=1
-		break
-	fi
-	sleep 1
-done
-[ -n "$ready" ] || fail "server not ready within 30s"
+start() { # start IMAGE: run it as $app and wait until it's ready; sets $base and $metrics
+	docker run -d --name "$app" --network "$net" -p 127.0.0.1::8090 -p 127.0.0.1::9091 \
+		--read-only --cap-drop ALL --security-opt no-new-privileges --memory 128m \
+		-e JOBTRACK_DATABASE_URL="$db_url" -e JOBTRACK_ALLOWED_LOGINS="$login" \
+		-e JOBTRACK_METRICS_ADDR=0.0.0.0:9091 "$1" >/dev/null
+	base="http://$(docker port "$app" 8090/tcp | head -n 1)"
+	metrics="http://$(docker port "$app" 9091/tcp | head -n 1)/metrics"
+	# The image's own health check, run by hand rather than waiting for Docker's interval.
+	for _ in $(seq 30); do
+		docker exec "$app" /jobtrack healthcheck 2>/dev/null && return
+		sleep 1
+	done
+	fail "server not ready within 30s"
+}
+start "$image"
 
 # status METHOD PATH [curl args...]: prints the HTTP status; the body goes to $body.
 body=$(mktemp)
@@ -123,6 +128,20 @@ code=$(docker inspect "$app" --format '{{.State.ExitCode}}')
 docker logs "$app" 2>&1 | grep -q '"msg":"stopped cleanly"' || fail "no clean shutdown in the logs"
 if docker logs "$app" 2>&1 | grep -q '"level":"ERROR"'; then
 	fail "errors in the logs"
+fi
+
+if [ -n "$previous" ]; then
+	echo "- the previous release on the new schema (what a rollback leaves): $previous"
+	docker rm "$app" >/dev/null
+	start "$previous"
+	for path in companies applications contacts watches postings stats; do
+		expect 200 "$(status GET "/api/v1/$path" "${as_user[@]}")" "previous release: $path"
+	done
+	expect 201 "$(status POST /api/v1/companies "${as_user[@]}" -H 'Content-Type: application/json' -d '{"name":"Rollback Test Co"}')" \
+		"previous release: create a company"
+	if docker logs "$app" 2>&1 | grep -q '"level":"ERROR"'; then
+		fail "errors in the previous release's logs"
+	fi
 fi
 
 echo "PASS: $image"

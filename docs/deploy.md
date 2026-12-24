@@ -10,7 +10,7 @@ has the overview; this is the runbook.
 git push main
   └─ CI (ci.yml, ~1.5 min)            lint, unit + integration tests, web build, script lint
       └─ Release (release.yml, ~2 min) build arm64 image → smoke test it on arm64 → tag :main
-          └─ Pi cron (every 2 min)     deploy.sh: new :main digest? → pull → compose up --wait
+          └─ Pi cron (every 2 min)     deploy.sh: new :main digest? → pull → migrate → compose up --wait
                                        → host gate (/readyz on 127.0.0.1:8090) → else roll back
 ```
 
@@ -20,7 +20,7 @@ what the previous one passed, so a bad commit has to get through three gates:
 | Gate | Where | Catches | Doesn't catch |
 |---|---|---|---|
 | **1. CI** | GitHub, every push and PR | Broken code, failing tests, stale generated code, bad workflows | Anything about the built image |
-| **2. Smoke test** | GitHub arm64 runner, before `:main` moves | An image that won't migrate, start, serve, log in or shut down cleanly | Differences between the test setup and production |
+| **2. Smoke test** | GitHub arm64 runner, before `:main` moves | An image that won't migrate, start, serve, log in or shut down cleanly; a migration the previous release can't live with | Differences between the test setup and production |
 | **3. Health gate** | The Pi, in `deploy.sh` | Anything that stops *production* from becoming ready: its config, its data, its network | Bugs that leave `/readyz` green |
 
 A build that fails gate 1 or 2 never becomes `:main`, so the Pi never sees it. Gate 3 is
@@ -56,10 +56,12 @@ The user crontab runs:
 ## Watching it
 
 - **ntfy** (phone): every deploy, every rollback (high priority), a failed rollback
-  (urgent), a failed backup (high priority), and the weekly restore test (low if it
+  (urgent), a database ahead of the running code (urgent), a failed backup (high priority), and the weekly restore test (low if it
   passed, high if not).
 - **Uptime Kuma** (`:8443`): the *jobtrack* push monitor. `heartbeat.sh` checks `/readyz`
   from the host every minute and pushes up or down. If pushes stop, Kuma alerts anyway.
+  With `JOBTRACK_MONITORING_CONTAINER` set in `.env`, it also pushes down when Prometheus
+  isn't up; the message then says "jobtrack is fine, but monitoring is down".
   Kuma can't poll jobtrack itself: see the comment at the top of
   [`heartbeat.sh`](../deploy/heartbeat.sh).
 - **Homepage** (`:10000`): a jobtrack tile that links to the app.
@@ -241,17 +243,54 @@ server-wide role, and is unaffected. `make test-backup` runs this same command.
 A rollback swaps the image, not the database: migrations that already ran stay. So every
 migration has to work with the previous release too (expand, then contract):
 
+The release's smoke test checks this: it runs the previous release on the schema the new
+one made and asks it for every main page. `deploy.sh` runs a release's migrations before
+it replaces the api, so for a few seconds in every deploy the old release really does
+serve on the new schema.
+
 - Add columns and tables freely; give new `NOT NULL` columns a default.
 - Drop or rename in a *later* release, once nothing running uses the old shape.
 - A migration that fails is rolled back by its transaction, so a release whose migration
-  fails leaves the database as it was.
+  fails leaves the database as it was, and the api is never stopped. (With several
+  migrations in one release, those before the failed one stay.)
+
+### Undoing a migration
+
+For the notification **"jobtrack: database is ahead of the code"**: the running release is
+older than the database's schema, usually after a rollback. `/readyz` only checks that the
+database answers, so look at the pages themselves, and at the api's log for
+`column ... does not exist` or `relation ... does not exist`:
+
+```bash
+cd ~/stacks/jobtrack
+docker compose logs --since 10m api | grep '"level":"ERROR"'
+```
+
+If everything works, the migration only added things. Leave it, and fix the release.
+
+If pages fail, undo the migration with the image that brought it. An older image can't: it
+doesn't have that migration's down step, and says `version not found`. `deploys.log` has
+the failed release's tag:
+
+```bash
+cd ~/stacks/jobtrack
+export JOBTRACK_IMAGE=ghcr.io/arjunshastry16/jobtrack:sha-<the failed release>
+docker compose run --rm --no-deps migrate migrate status
+docker compose run --rm --no-deps migrate migrate down      # undoes the newest one; repeat if it brought more
+unset JOBTRACK_IMAGE
+```
+
+The down step deletes what the migration added, including anything written there since. If
+the migration itself deleted data, no down step brings it back: restore last night's
+[backup](#backups).
 
 ## Testing the deploy machinery
 
 `make test-deploy` runs `deploy.sh` and `heartbeat.sh` against a throwaway stack
 (project `jobtrack-deploytest`, port 8092) and a local registry, next to production
-without touching it. It covers a deploy, a no-op, two kinds of rollback, the failed-build
-skip, `--force`, the lock, a revert, and the Kuma heartbeat.
+without touching it. It covers a deploy, a no-op, two kinds of rollback (and that a failed
+migration never stops the api), the failed-build skip, `--force`, the lock, a revert, the
+warning about a database ahead of the code, and the Kuma heartbeat.
 
 `make test-backup` runs `backup.sh` against a throwaway database (project
 `jobtrack-backuptest`) on 40 pretend nights in a row and checks what's kept, that a

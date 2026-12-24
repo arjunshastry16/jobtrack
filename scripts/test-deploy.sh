@@ -83,6 +83,11 @@ image_in_env() { grep -q "^JOBTRACK_IMAGE=.*@$(digest_of "$1")\$" "$stack/.env";
 serving() { curl -fsS -o /dev/null --max-time 3 "http://127.0.0.1:$app_port/readyz"; }
 runs() { [ "$(running_tag)" = "$1" ]; }
 said() { grep -q -- "$1" <<<"$out"; }
+unsaid() { ! said "$1"; }
+api_instance() { # the api container and when it started
+	(cd "$stack" && docker inspect --format '{{.Id}} {{.State.StartedAt}}' "$(docker compose ps -q api)")
+}
+sql() { (cd "$stack" && docker compose exec -T db psql -U jobtrack -d jobtrack -Atc "$1"); }
 logged() { tail -n 1 "$stack/deploys.log" 2>/dev/null | grep -q -- "$1"; }
 
 echo "setup: registry, releases and a test stack"
@@ -135,9 +140,12 @@ check "api runs v2" runs v2
 check "serving" serving
 check "recorded as deployed" logged "deployed sha-2222222 (was sha-1111111)"
 check "notified" said "notify: jobtrack deployed sha-2222222"
+check "no schema warning" unsaid "database is ahead"
+check "schema versions compared" unsaid "couldn't compare"
 
-echo "3. :main moves to a build whose migrations fail: rolled back"
+echo "3. :main moves to a build whose migrations fail: rolled back, the api never stopped"
 release bad-migrate
+api_before=$(api_instance)
 deploy
 check "exit 1" [ "$rc" = 1 ]
 check ".env back on v2" image_in_env v2
@@ -145,6 +153,9 @@ check "api runs v2" runs v2
 check "serving" serving
 check "recorded as failed" logged "FAILED sha-badbad1, rolled back to sha-2222222"
 check "notified" said "notify: jobtrack deploy failed"
+check "says the migration failed" said "sha-badbad1 couldn't migrate the database; rolled back"
+check "the api wasn't replaced or restarted" [ "$(api_instance)" = "$api_before" ]
+check "no schema warning" unsaid "database is ahead"
 check "failed digest remembered" [ "$(cat "$stack/.deploy-failed")" = "$(digest_of bad-migrate)" ]
 
 echo "4. the same failed build again: skipped"
@@ -160,6 +171,7 @@ check "exit 1" [ "$rc" = 1 ]
 check "api runs v2" runs v2
 check "serving" serving
 check "recorded as failed" logged "FAILED sha-badbad2, rolled back to sha-2222222"
+check "says it wasn't healthy" said "sha-badbad2 didn't become healthy; rolled back"
 
 echo "6. --force retries a failed build"
 deploy --force
@@ -184,11 +196,29 @@ check "serving" serving
 check "failed marker cleared" [ ! -e "$stack/.deploy-failed" ]
 check ".env still private" [ "$(stat -c %a "$stack/.env")" = 600 ]
 
-echo "9. bad arguments"
+echo "9. a rollback that leaves the database on a newer schema: says so"
+# What a release that migrated and then failed its gate leaves behind (game day 3).
+sql "INSERT INTO goose_db_version (version_id, is_applied) VALUES (9999, true)" >/dev/null
+release bad-port
+deploy
+check "exit 1" [ "$rc" = 1 ]
+check "api runs v1" runs v1
+check "warned" said "notify: jobtrack: database is ahead of the code: sha-1111111 is running, but the database is on schema 9999"
+check "recorded" logged "WARNING sha-1111111 runs on schema 9999 but only knows"
+
+echo "10. a good release on that schema: deployed, but still says so"
+release v2
+deploy
+check "exit 0" [ "$rc" = 0 ]
+check "api runs v2" runs v2
+check "warned" said "database is ahead of the code: sha-2222222"
+sql "DELETE FROM goose_db_version WHERE version_id = 9999" >/dev/null
+
+echo "11. bad arguments"
 deploy --sideways
 check "exit 64" [ "$rc" = 64 ]
 
-echo "10. heartbeat.sh reports to Kuma"
+echo "12. heartbeat.sh reports to Kuma"
 # A stand-in for Kuma's push endpoint: answers 200 and writes down each request's path.
 kuma_log=$work/kuma.log
 python3 - "$kuma_port" "$kuma_log" <<'PY' &
@@ -225,6 +255,17 @@ echo "JOBTRACK_KUMA_PUSH_URL=http://127.0.0.1:$kuma_port/api/push/t0ken?status=u
 heartbeat
 check "up: exit 0" [ "$rc" = 0 ]
 check "up: pushed status=up" pushed '^/api/push/t0ken?status=up&msg=ready&ping=[0-9]*$'
+# The registry's container stands in for Prometheus's.
+echo "JOBTRACK_MONITORING_CONTAINER=$registry" >>"$stack/.env"
+heartbeat
+check "monitoring up: pushed status=up" pushed '^/api/push/t0ken?status=up&msg=ready&'
+docker stop -t 1 "$registry" >/dev/null
+heartbeat
+check "monitoring stopped: exit 0" [ "$rc" = 0 ]
+check "monitoring stopped: pushed status=down" pushed "?status=down&msg=jobtrack+is+fine.*monitoring+is+down.*$registry+is+exited&"
+docker rm "$registry" >/dev/null
+heartbeat
+check "monitoring gone: pushed status=down" pushed "?status=down&msg=jobtrack+is+fine.*$registry+is+missing&"
 (cd "$stack" && docker compose stop api >/dev/null 2>&1)
 heartbeat
 check "down: exit 0" [ "$rc" = 0 ]

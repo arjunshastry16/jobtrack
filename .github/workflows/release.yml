@@ -4,7 +4,8 @@ name: Release
 #
 #   build    cross-compile the arm64 image on x86_64, push ghcr.io/<owner>/jobtrack:sha-<short>
 #   smoke    on an arm64 runner, start that exact image (by digest) against a throwaway
-#            Postgres and check it works: scripts/smoke-image.sh
+#            Postgres and check it works, then that the current :main still works on its
+#            schema, as after a rollback: scripts/smoke-image.sh
 #   promote  point :main at it, which is what the Pi pulls (step 4.4)
 #
 # So :main only ever names an image that passed CI and actually started. A failed smoke
@@ -113,8 +114,14 @@ jobs:
       # The exact image that was pushed (by digest, not by tag).
       - name: Pull
         run: docker pull "$IMAGE"
-      - name: Smoke test
-        run: scripts/smoke-image.sh "$IMAGE" "${{ needs.build.outputs.short }}"
+      # :main still names the previous release here; promote moves it.
+      - name: Smoke test, and the previous release on the new schema
+        env:
+          SHORT: ${{ needs.build.outputs.short }}
+          PREVIOUS: ${{ needs.build.outputs.image }}:main
+        run: |
+          docker pull "$PREVIOUS"
+          scripts/smoke-image.sh "$IMAGE" "$SHORT" "$PREVIOUS"
 
   promote:
     name: Tag as main

@@ -8,15 +8,19 @@
 # Each run asks the registry which image the channel tag (:main) points at. If it isn't
 # what .env runs, it:
 #   1. pulls the new image by digest and writes it into .env,
-#   2. runs `docker compose up -d --wait`, so migrations run and the API must turn healthy,
-#   3. gates on the host: the api container runs the new image and /readyz answers 200,
-#   4. on failure, puts the previous image back, brings it up and checks it the same way.
+#   2. runs its migrations while the old api keeps serving, so one that fails costs no
+#      downtime,
+#   3. runs `docker compose up -d --wait`, so the new API must turn healthy,
+#   4. gates on the host: the api container runs the new image and /readyz answers 200,
+#   5. on failure, puts the previous image back, brings it up and checks it the same way.
 # Every deploy and rollback goes to ntfy (JOBTRACK_NTFY_URL in .env) and deploys.log.
 #
 # A digest that failed is remembered (.deploy-failed) and not retried every 2 minutes;
 # the next image on the channel is tried as normal, and --force retries the failed one.
 # Rollback only swaps the image: migrations aren't reversed, so they must stay
-# backwards-compatible (add columns, don't drop or rename them in the same release).
+# backwards-compatible (add columns, don't drop or rename them in the same release). If
+# the database ends up on a newer schema than the running image knows, an urgent
+# notification says so: /readyz can answer 200 while pages fail (docs/gamedays/03).
 set -euo pipefail
 export PATH=/usr/local/bin:/usr/bin:/bin
 
@@ -129,6 +133,34 @@ up() {
 	return 1
 }
 
+# migrate_new: run the new image's migrations with the old api still up. Migrations have to
+# work with the previous release anyway (it's what a rollback returns to).
+migrate_new() {
+	docker compose run --rm -T migrate 2>&1 </dev/null | tail -n 20
+}
+
+# schema_ahead: succeeds if the database has migrations the image in .env doesn't, and
+# sets $db_schema and $image_schema. If either can't be read, that's logged, not fatal.
+schema_ahead() {
+	db_schema=$(docker compose exec -T db psql -U jobtrack -d jobtrack -Atc \
+		'SELECT max(version_id) FROM goose_db_version' 2>/dev/null </dev/null) || db_schema=
+	# The last row of `migrate status` is the newest migration the image carries.
+	image_schema=$(docker compose run --rm --no-deps -T migrate migrate status 2>/dev/null </dev/null |
+		awk 'END { print $1 }') || image_schema=
+	if ! [[ $db_schema =~ ^[0-9]+$ && $image_schema =~ ^[0-9]+$ ]]; then
+		log "couldn't compare schema versions (database: ${db_schema:-?}, image: ${image_schema:-?})"
+		return 1
+	fi
+	[ "$db_schema" -gt "$image_schema" ]
+}
+
+# warn_if_schema_ahead IMAGE: tell the owner if IMAGE is serving on a newer schema.
+warn_if_schema_ahead() {
+	schema_ahead || return 0
+	record "WARNING $(label "$1") runs on schema $db_schema but only knows $image_schema"
+	notify "jobtrack: database is ahead of the code" "$(label "$1") is running, but the database is on schema $db_schema and it only knows $image_schema. Pages may fail even though /readyz is fine. See 'Undoing a migration' in docs/deploy.md." urgent
+}
+
 # prune: remove this repository's images other than the running one and the previous one
 # (the rollback target), so old releases don't pile up on the SD card.
 prune() {
@@ -162,21 +194,31 @@ else
 fi
 
 set_image "$new"
-if up "$new"; then
+migrated=
+if migrate_new; then migrated=1; fi
+if [ -n "$migrated" ] && up "$new"; then
 	rm -f .deploy-failed
 	record "deployed $(label "$new") (was $(label "$current"))"
 	notify "jobtrack deployed $(label "$new")" "Was $(label "$current"). Healthy and serving."
+	warn_if_schema_ahead "$new"
 	prune "$new" "$current"
 	exit 0
 fi
 
-log "$(label "$new") failed its health gate; recent logs:"
-docker compose logs --no-color --tail 20 migrate api 2>&1 || true
+if [ -n "$migrated" ]; then
+	why="didn't become healthy"
+	log "$(label "$new") failed its health gate; recent logs:"
+	docker compose logs --no-color --tail 20 migrate api 2>&1 || true
+else
+	why="couldn't migrate the database"
+	log "$(label "$new") failed to migrate the database (its output is above); the api wasn't touched"
+fi
 echo "$target" >.deploy-failed
 set_image "$current"
 if up "$current"; then
 	record "FAILED $(label "$new"), rolled back to $(label "$current")"
-	notify "jobtrack deploy failed" "$(label "$new") didn't become healthy; rolled back to $(label "$current"), which is serving." high
+	notify "jobtrack deploy failed" "$(label "$new") $why; rolled back to $(label "$current"), which is serving." high
+	warn_if_schema_ahead "$current"
 	exit 1
 fi
 record "FAILED $(label "$new") and rollback to $(label "$current") FAILED"
