@@ -2,16 +2,78 @@
 
 [![CI](https://github.com/arjunshastry16/jobtrack/actions/workflows/ci.yml/badge.svg)](https://github.com/arjunshastry16/jobtrack/actions/workflows/ci.yml)
 
-A self-hosted job-search tracker, written in Go and run like a production service on a Raspberry Pi 5.
+A self-hosted job-search tracker, written in Go and run like a production service on a
+Raspberry Pi 5: automatic deploys that roll themselves back, SLOs with burn-rate alerts,
+backups that are restored every week to prove they work, load tests, and planned failures
+with a postmortem for each.
 
-> 🚧 Work in progress. It is being built in small, reviewable steps.
+![The board: applications in columns by stage](docs/images/board.png)
 
-## What it does (planned)
+*(Screenshots show invented companies.)*
 
-- Track companies, applications and every stage change (applied → screen → onsite → offer)
-- Follow-up reminders pushed to your phone
-- Watch company job boards (Greenhouse, Lever, Ashby, SmartRecruiters, Workday) and collect new matching postings
-- Funnel stats: response rate, interview rate, time in each stage
+## What it does
+
+- Tracks companies, applications and every stage change (applied → screening →
+  interviewing → offer) on a drag-and-drop board
+- Sends follow-up reminders to your phone when an application goes quiet
+- Watches company job boards (Greenhouse, Lever, Ashby, SmartRecruiters, Workday) every
+  night and collects new postings that match
+- Shows funnel stats: response rate, how many reach each stage, time spent in each
+
+| Postings inbox | Stats |
+|---|---|
+| ![New postings that matched, with a Save to wishlist button](docs/images/postings.png) | ![Funnel and time in each stage](docs/images/stats.png) |
+
+## How it runs
+
+```mermaid
+flowchart LR
+    you["Phone / laptop"] -->|"HTTPS, tailnet only"| serve["tailscale serve<br/>adds the caller's login"]
+    dev["git push"] --> ci["GitHub Actions<br/>CI, arm64 image, smoke test"]
+    ci --> ghcr[("GHCR :main")]
+
+    subgraph pi["Raspberry Pi 5"]
+        serve --> api["jobtrack api, one Go binary<br/>REST API + React app<br/>job workers, scheduler"]
+        api <--> db[("Postgres<br/>data + job queue")]
+        cron["cron: deploy.sh<br/>every 2 min"] -->|"migrate, replace,<br/>check, or roll back"| api
+        prom["Prometheus"] -->|scrapes| api
+        prom --> graf["Grafana"]
+        prom --> am["Alertmanager"]
+        kuma["Uptime Kuma"]
+        hb["cron: heartbeat.sh<br/>every minute"] --> kuma
+    end
+
+    ghcr -->|"pulled, never pushed"| cron
+    api -->|"nightly, politely"| boards["Company job boards"]
+    am --> ntfy["ntfy → phone"]
+    api -->|reminders| ntfy
+    cron -->|"every deploy"| ntfy
+    kuma --> ntfy
+```
+
+- **Backend:** Go (`net/http`, `pgx`, `sqlc`, `goose`), Postgres, and a job queue in
+  Postgres (`FOR UPDATE SKIP LOCKED`) with leases, retries and a dead-letter state
+- **Frontend:** React + TypeScript, typed from the OpenAPI spec, embedded in the Go binary
+- **Delivery:** GitHub Actions → arm64 image on GHCR → the Pi pulls it, checks it, and
+  rolls back by itself if it isn't healthy
+- **Operations:** Prometheus, Grafana and Alertmanager; SLOs with burn-rate alerts;
+  nightly backups and a weekly automated restore test
+
+It shares the Pi with Nextcloud and other services, so every container has memory, CPU and
+process limits.
+
+### In numbers
+
+All measured on the Pi, in production unless it says otherwise:
+
+| | |
+|---|---|
+| Latency, page views from the UI | p95 4 ms at 13 requests a second; was 15 ms before [tuning](docs/perf.md) |
+| Highest load tested | 210 requests a second for a minute, none failed |
+| Memory in use | api about 15 MB, Postgres about 50 MB |
+| Push to live | about 6 minutes, by itself |
+| Failed deploy | detected and rolled back in [4 seconds](docs/gamedays/03-bad-migration.md) |
+| Database outage | alert on the phone in [6 seconds](docs/gamedays/01-database-down.md); recovered 1.5 s after the database |
 
 ## Job boards
 
@@ -36,13 +98,6 @@ It may stop working whenever Workday changes its site.
 Not supported: LinkedIn and Naukri. Their terms forbid scraping, so those applications are
 entered by hand.
 
-## How it runs (planned)
-
-- **Backend:** Go (`net/http`, `pgx`, `sqlc`, `goose`), Postgres, and a Postgres-backed job queue (`FOR UPDATE SKIP LOCKED`)
-- **Frontend:** React + TypeScript, embedded in the Go binary
-- **Delivery:** GitHub Actions → arm64 image on GHCR → pull-based deploy on the Pi with health-gated automatic rollback
-- **Operations:** Prometheus, Grafana and Alertmanager; SLOs with burn-rate alerts; nightly backups with automated restore tests
-
 ## Production on the Pi
 
 [`deploy/compose.yml`](deploy/compose.yml) runs in `~/stacks/jobtrack` next to a private
@@ -65,13 +120,16 @@ The Pi pulls; nothing pushes to it, so CI never holds credentials for it.
 which digest `:main` points at. If that differs from `.env`, it:
 
 1. pulls the image and pins it in `.env`;
-2. runs `docker compose up -d --wait`, so migrations must succeed and the API must turn
-   healthy;
-3. checks from the host, on the published port, that `/readyz` answers 200 from the new
+2. runs the new migrations while the old API keeps serving, so one that fails costs no
+   downtime;
+3. runs `docker compose up -d --wait`, so the new API must turn healthy;
+4. checks from the host, on the published port, that `/readyz` answers 200 from the new
    image.
 
 If any of that fails, it puts the previous image back, brings it up, and checks it the
-same way. Every deploy and rollback goes to ntfy and `deploys.log`.
+same way. Every deploy and rollback goes to ntfy and `deploys.log`. A rollback doesn't undo
+migrations, so if the database ends up on a newer schema than the running image knows, it
+says so, urgently.
 
 A failed digest isn't retried every 2 minutes: the next push is tried as normal, and
 `deploy.sh --force` retries the failed one. A lock stops runs from overlapping, and only
@@ -81,13 +139,14 @@ the current and previous images are kept.
 against a throwaway stack and a local registry. It checks:
 
 - a deploy, and a no-op when nothing changed;
-- a rollback from a build whose migrations fail;
+- a rollback from a build whose migrations fail, without the running API stopping;
 - a rollback from a build that is healthy inside its container but unreachable on the
   published port;
+- the warning when the database is ahead of the code;
 - that a failed build is skipped, `--force`, the lock, and a revert.
 
 Uptime Kuma watches the app through [`deploy/heartbeat.sh`](deploy/heartbeat.sh), which
-pushes the result of `/readyz` every minute. The runbook, covering the three gates a
+pushes the result of `/readyz`, and whether Prometheus is up, every minute. The runbook, covering the three gates a
 commit passes, day-to-day commands, rolling back by hand, migration rules and the
 bad-build drill, is [`docs/deploy.md`](docs/deploy.md).
 
@@ -139,7 +198,7 @@ no login. Defined in [`internal/metrics`](internal/metrics/metrics.go):
 | `jobtrack_jobs_oldest_due_seconds{kind}` | How long the longest-waiting due job has waited |
 | `jobtrack_jobs_processed_total{kind,outcome}`, `jobtrack_job_duration_seconds{kind}` | Background job runs: done, retry, dead, lease lost |
 | `jobtrack_job_leases_expired_total{kind}` | Jobs recovered from a worker that died mid-job |
-| `jobtrack_board_fetches_total{board,outcome}`, `jobtrack_board_fetch_duration_seconds{board}` | Job board fetches: ok, not found, rate limited, error |
+| `jobtrack_board_fetches_total{board,outcome}`, `jobtrack_board_fetch_duration_seconds{board}` | Job board fetches: ok, not found, rate limited, blocked, error |
 | `jobtrack_postings_new_total{board}` | Postings stored for the first time |
 | `jobtrack_build_info{version,goversion}` | Which build is running |
 
@@ -235,6 +294,36 @@ and what it changed:
    and the job ran again once its lease ran out, storing nothing twice. It found a
    bot-check page using up a fetch's retries in 25 seconds, and a killed client's query
    holding its locks in Postgres; both fixed.
+3. [**A bad migration**](docs/gamedays/03-bad-migration.md): one that passed CI but broke
+   on production's data was rolled back in 4 seconds with nobody involved. A rehearsal of a
+   nastier one, a renamed column, showed a rollback reporting success with a page broken;
+   the release now tests the previous version on the new schema. It also turned up
+   Prometheus, down unnoticed for 9 days since a power cut; Uptime Kuma now watches it.
+
+## What I'd change at scale
+
+This is sized for one person and one small machine. What would have to change, roughly in
+the order it would hurt:
+
+- **One Pi is one point of failure.** The database, its backups, the monitoring and the app
+  share a board, a disk and a power supply. First, copy the backups off the Pi; then a
+  managed Postgres with point-in-time recovery, and monitoring that lives somewhere else.
+- **A deploy costs a second or two of downtime,** because Compose stops the old API before
+  starting the new one. Two replicas behind a load balancer, replaced one at a time, would
+  remove that. The schema rule it needs (each migration works with the previous release) is
+  already kept and tested.
+- **The API and the job workers share a process.** With more traffic I'd run them
+  separately (same binary, another command), so a heavy board sync can't slow a page and
+  each can be scaled alone. The queue is ready: `SKIP LOCKED` lets any number of workers
+  share it. The per-board rate limits aren't, since they live in one process's memory.
+- **The job queue is a Postgres table.** That's right here: a job is saved in the same
+  transaction as the data it's about, with nothing else to run. At thousands of jobs a second
+  the polling and dead rows would become the bottleneck, and a dedicated queue worth its cost.
+- **Access is one allowlist of Tailscale logins,** and every row belongs to whoever is
+  allowed in. More users means real accounts (OIDC) and an owner on every row.
+- **Availability is measured on very little traffic,** so one failed request moves it a lot.
+  With real users the same SLOs would mean more; at this size, counting minutes of downtime
+  would be fairer.
 
 ## Development
 
@@ -292,7 +381,9 @@ Every commit on main that passes CI is released by
    - the login check returns 401 and 403;
    - a company can be created and listed;
    - the web app is embedded;
-   - SIGTERM shuts it down cleanly.
+   - SIGTERM shuts it down cleanly;
+   - the previous release still serves every main page on the new schema, which is what a
+     rollback would leave.
 3. **Promote:** only then does `:main` move to it. The Pi deploys `:main`, so it only ever
    gets an image that passed CI and actually started.
 
